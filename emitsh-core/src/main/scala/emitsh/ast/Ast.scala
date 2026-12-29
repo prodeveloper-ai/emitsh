@@ -249,6 +249,15 @@ private[emitsh] enum Stmt:
   case SetPositional(args: List[ArgItem])
   case ExecRedirects(redirects: List[Redirect])
 
+  /** A new folder for temporary files, and a variable with its path. Its name is `prefix`, a dot and six random characters. The
+    * script removes it when it ends.
+    */
+  case TempDir(prefix: String, name: String, scopeId: ScopeId)
+
+  /** `action` runs when one of the signals comes. */
+  case Trap(action: List[Stmt], signals: List[Signal])
+  case ResetTrap(signals: List[Signal])
+
   /** None is the innermost loop. */
   case Break(levels: Option[Int])
   case Continue(levels: Option[Int])

@@ -10,13 +10,28 @@ import emitsh.types.Pattern
 /** Stage 4: writes a script as shell text. It decides nothing: every construct has one form. */
 private[emitsh] object Render:
   private[compiler] def apply(unit: LinkedScript, code: Hygienic, config: CompileConfig): String =
-    val renderer  = new Render(config.indentWidth)
+    val folders   = code.tempDirs.zipWithIndex.map((dir, i) => dir.name -> Startup.folder(i + 1)).toMap
+    val marksEnd  = !unit.isLibrary && Startup.marksEnd(code, config)
+    val renderer  = new Render(config.indentWidth, folders, marksEnd)
     val shebang   = Option.when(!unit.isLibrary)(unit.targetId.shebang)
     val options   = if unit.isLibrary then None else shellOptions(unit, config)
     val header    = shebang.toList ++ portability(unit, config) ++ options
-    val functions = code.functions.map(f => renderer.function(f.fn.name, f.body))
-    val main      = renderer.script(code.main, config.protectiveOptions.errexit)
-    (header :: functions ::: List(main)).filter(_.nonEmpty).map(_.map(_ + "\n").mkString).mkString("\n")
+    val byTraps   = calledByTraps(unit, code)
+    val functions = code.functions.map(f => renderer.function(f.fn.name, f.body, byTraps(f.fn.name)))
+    val programs  = if unit.isLibrary then Nil else Startup.commandGuard(code, config)
+    val startup   =
+      if unit.isLibrary then Nil else List(Startup.capabilityGuard(unit, code, config), Startup.cleanup(code, config))
+    val main = renderer.script(code.main, config.protectiveOptions.errexit)
+    (header :: programs :: functions ::: startup ::: List(main)).filter(_.nonEmpty).map(_.map(_ +
+      "\n").mkString).mkString("\n")
+
+  /** The functions that can run inside a trap. Who gets the name of a function, or reads a library, can call it from there. */
+  private def calledByTraps(unit: LinkedScript, code: Hygienic): Set[String] =
+    val roots = Tree.all(code.bodies.flatten).flatMap:
+      case Stmt.Trap(action, _) => Tree.calls(action)
+      case WordPart.FnName(fn)  => List(fn)
+      case _                    => Nil
+    unit.functions.reachable(roots.toList ::: unit.exports.toList.flatten).map(_.name).toSet
 
   private def portability(script: LinkedScript, config: CompileConfig): Option[String] =
     val caps = if script.caps.ids.isEmpty then "" else script.caps.ids.mkString(" caps=", ",", "")
@@ -44,6 +59,9 @@ private[emitsh] object Render:
   /** What stands between `<<EOF` and `EOF`, with a newline at its end unless it is empty. */
   def hereDocText(body: Either[String, Word]): String = new Render(0).hereDocText(body)
 
+  /** Commands as one line, followed by their here-documents. */
+  def commands(list: AndOr): String = new Render(0).commands(list)
+
   /** Commands as the script has them, for a message. The texts of their here-documents are left out. */
   def commandText(commands: Pipeline): String = new Render(0).pipeline(commands)
 
@@ -70,22 +88,39 @@ private[emitsh] object Render:
   * @param leave the command that ends the function, or the subshell in it, with the status of the statement before
   * @param isLast whether the function or subshell ends after the statement anyway, with its status
   * @param errexit whether the script has `set -e`
+  * @param inTrap whether a trap can be running. `exit` and, in Bash 5.2, `return` without a status then give the one from before the
+  *   trap, which is 0 more often than not
   */
-private final case class Place(leave: Option[OwnCommand], isLast: Boolean, errexit: Boolean):
-  def before: Place   = copy(isLast = false)
-  def guard: String   = leave.filterNot(_ => isLast).fold("")(command => s" || ${command.text}")
-  def subshell: Place = if leave.isEmpty then this else Place(Some(OwnCommand.Exit), isLast = true, errexit)
+private final case class Place(leave: Option[OwnCommand], isLast: Boolean, errexit: Boolean, inTrap: Boolean = false):
+  def before: Place                = copy(isLast = false)
+  def guard: String                = leave.filterNot(_ => isLast).fold("")(command => s" || ${leaving(command)}")
+  def leaving(command: OwnCommand) = if inTrap then s"${command.text} \"$$?\"" else command.text
+  def subshell: Place              = if leave.isEmpty then this else copy(leave = Some(OwnCommand.Exit), isLast = true)
 
-private final class Render(indentWidth: Int):
+/** @param folders the variable that remembers the temporary folder, for each that the script makes, by the name that the script has
+  * @param marksEnd whether `exit` goes through [[Startup.Exit]] where the status can be 0
+  */
+private final class Render(indentWidth: Int, folders: Map[String, String] = Map.empty, marksEnd: Boolean = false):
   import Render.*
 
   /** The here-documents of the line that is being written. They follow it, in the order of their `<<`. */
   private val hereDocs = ListBuffer.empty[String]
 
-  def script(main: List[Stmt], errexit: Boolean): List[String] = statements(main, Place(None, isLast = false, errexit))
+  def script(main: List[Stmt], errexit: Boolean): List[String] =
+    val end =
+      if marksEnd && !leaves(main) then List(s"${Startup.Ended}=$$?") else Nil
+    statements(main, Place(None, isLast = false, errexit)) ::: end
 
-  def function(name: String, body: List[Stmt]): List[String] =
-    s"$name() {" :: block(body, Place(Some(OwnCommand.Return), isLast = true, errexit = false)) ::: List("}")
+  /** Whether a statement after these could not run, which ShellCheck reports. */
+  private def leaves(stmts: List[Stmt]): Boolean = stmts.lastOption.exists:
+    case Stmt.Exit(_)                   => true
+    case Stmt.If(branches, orElse, Nil) => branches.forall((_, body) => leaves(body)) && leaves(orElse)
+    case _                              => false
+
+  def function(name: String, body: List[Stmt], inTrap: Boolean): List[String] =
+    s"$name() {" :: block(body, Place(Some(OwnCommand.Return), isLast = true, errexit = false, inTrap)) ::: List("}")
+
+  def commands(list: AndOr): String = line(andOr(list))
 
   /** One entry for each statement line. A quoted text can hold newlines of its own, and so does a here-document, and both must
     * stay as they are, so an entry is indented at its start only.
@@ -133,7 +168,7 @@ private final class Render(indentWidth: Int):
       // Bash 3.2 goes on after a subshell that fails, also under set -e. With `|| exit` after the parenthesis, no shell would stop
       // at a failure inside it.
       val check = if at.errexit then
-        List(s"(${OwnCommand.Exit.text} \"$$?\") || ${OwnCommand.Exit.text}")
+        List(s"(${OwnCommand.Exit.text} \"$$?\") || ${at.leaving(OwnCommand.Exit)}")
       else Nil
       "(" :: block(body, at.subshell) ::: end :: check
     case Stmt.Background(commands, pid, _) => List(line(s"${andOr(commands)} &"), s"$pid=$$!")
@@ -142,7 +177,37 @@ private final class Render(indentWidth: Int):
       pids.zipWithIndex.map((pid, i) =>
         line(s"${OwnCommand.Wait.text} ${argument(pid)}${(if i < pids.size - 1 then at.before else at).guard}")
       )
-    case single: OneLine => List(line(oneLine(single, at)))
+    case Stmt.TempDir(prefix, name, _) =>
+      val folder = folders(name)
+      val pad    = " " * indentWidth
+      val leave  = at.leave.getOrElse(OwnCommand.Exit).text
+      List(
+        // In one step, so that no signal finds a folder that the script does not know.
+        s"$folder=$$(${OwnCommand.Mktemp.text} -d \"$${TMPDIR:-/tmp}/$prefix.XXXXXX\") || $leave 1",
+        // The cleanup removes only what looks like this, so nothing else may pass for a new folder.
+        s"case $$$folder in",
+        s"$pad/${Startup.made(prefix)}) ;;",
+        // TMPDIR can be relative, and the script can go elsewhere before it ends.
+        s"$pad${Startup.made(prefix)}) $folder=$$PWD/$$$folder ;;",
+        s"$pad*)",
+        s"$pad${pad}printf '%s\\n' 'mktemp has made no folder $prefix.XXXXXX' >&2",
+        s"$pad$pad$leave 1",
+        s"$pad$pad;;",
+        "esac",
+        s"$name=$$$folder",
+      )
+    case Stmt.Trap(action, signals) =>
+      // The commands of a trap are a text, which the shell reads when it runs them. In it `set -e` works as in the script, also where the
+      // signal comes in the middle of a condition.
+      val inside = Place(None, isLast = false, at.errexit, inTrap = true)
+      val text   = action match
+        case Nil       => Some(OwnCommand.Nothing.text)
+        case List(one) => simple(one, inside).map(_()).filterNot(_.contains('\n'))
+        case _         => None
+      val quoted = singleQuoted(text.getOrElse(block(action, inside).mkString("\n", "\n", "\n")))
+      List(own(OwnCommand.Trap, quoted :: signals.map(_.toString)*))
+    case Stmt.ResetTrap(signals) => List(own(OwnCommand.Trap, "-" :: signals.map(_.toString)*))
+    case single: OneLine         => List(line(oneLine(single, at)))
 
   /** The statements that are one line, whatever is in them. */
   private type OneLine = Stmt.Run | Stmt.SaveLastStatus | Stmt.ExportVar | Stmt.UnsetEnv | Stmt.Shift |
@@ -159,8 +224,10 @@ private final class Render(indentWidth: Int):
     case Stmt.ExecRedirects(redirects) => own(OwnCommand.Exec) + redirections(redirects) + at.guard
     case Stmt.Break(levels)            => own(OwnCommand.Break, levels.map(_.toString).toList*)
     case Stmt.Continue(levels)         => own(OwnCommand.Continue, levels.map(_.toString).toList*)
-    case Stmt.Exit(code)               => own(OwnCommand.Exit, status(code))
-    case Stmt.Return(code)             => own(OwnCommand.Return, status(code))
+    case Stmt.Exit(code)               =>
+      val command = if marksEnd && !code.left.exists(_ != 0) then Startup.Exit else OwnCommand.Exit.text
+      s"$command ${status(code)}"
+    case Stmt.Return(code) => own(OwnCommand.Return, status(code))
 
   private def own(command: OwnCommand, args: String*): String = (command.text +: args).mkString(" ")
 

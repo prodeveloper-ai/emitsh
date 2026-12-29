@@ -340,11 +340,11 @@ Benchmark 2.
   1. `FR-15` raw traps: `onTrap(Signal.*)` and `resetTrap(Signal.*)` for
      `EXIT`, `INT`, `TERM`, `HUP`, `QUIT`.
   2. `FR-28` `mktempDir(prefix)` gated by `(using Builder[Posix2017, Mktemp])`,
-     emitting `mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX"` and recording
-     `RegisterTempCleanup`.
+     emitting `mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX"` and
+     recording the folder for the cleanup in the same statement.
   3. Stage 2 POSIX `AR-8` trap composition: pre-initialized post-hygiene temp
-     vars, idempotent `_emitsh_cleanup` in reverse order ending with `:`, and
-     `_emitsh_on_signal` for `INT`/`TERM` returning `130`/`143`.
+     vars, idempotent `_emitsh_cleanup` in reverse order that keeps the exit status, and
+     `_emitsh_on_signal` for `HUP`/`INT`/`TERM` ending with `129`/`130`/`143`.
   4. Optional pre-flight startup guards (`CR-5`, `FR-29`): `emitCommandGuard`
      (static single-literal external commands only) and `emitCapabilityGuard`
      (Stage 1 discovery of `CapEntry.startupCheck` trees, exiting `127` on
@@ -352,12 +352,12 @@ Benchmark 2.
   5. Remaining POSIX Stage 3 checks:
      - `ES004` (`Trap` boundary reset for enclosing loop/function depth),
      - `ES009` (`TrapConflict`: duplicate raw traps, raw traps/resets colliding
-       with `RegisterTempCleanup`, and traps/`RegisterTempCleanup` in Library
-       Mode),
+       with `mktempDir`, a trap that goes on beside waits and reads, and
+       traps/`mktempDir` in Library Mode),
      - `ES010` (undeclared capability and `CapEntry.startupCheck` boundary
        checks),
      - `ES012` (`TempDirWithoutCleanup` audit on raw `cmd("mktemp", ...)`
-       without `EXIT` trap or `RegisterTempCleanup`, suppressible via
+       without an `EXIT` trap, suppressible via
        `AuditRule.TempDirWithoutCleanup`, `CR-4`),
      - `ES015` (`RepeatedPosixTempDir`: POSIX `mktempDir` in loops or `ShFn`
        called more than once, non-suppressible, `PR-6`),

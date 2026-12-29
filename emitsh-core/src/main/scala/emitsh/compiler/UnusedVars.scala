@@ -31,7 +31,10 @@ private[compiler] object UnusedVars:
     if names.isEmpty then script
     else
       val dropped = names.toSet
-      Hygienic(drop(script.main, dropped), script.functions.map(f => f.copy(body = drop(f.body, dropped))))
+      script.copy(
+        main = drop(script.main, dropped),
+        functions = script.functions.map(f => f.copy(body = drop(f.body, dropped))),
+      )
 
   private def drop(stmts: List[Stmt], names: Set[String]): List[Stmt] = stmts.flatMap:
     case Stmt.Assign(name, _, _, _) if names(name)   => Nil
@@ -47,6 +50,7 @@ private[compiler] object UnusedVars:
       List(Stmt.Match(value, branches.map((p, body) => p -> drop(body, names)), redirects))
     case Stmt.Subshell(body, redirects) => List(Stmt.Subshell(drop(body, names), redirects))
     case Stmt.Group(body, redirects)    => List(Stmt.Group(drop(body, names), redirects))
+    case Stmt.Trap(action, signals)     => List(Stmt.Trap(drop(action, names), signals))
     case other                          => List(other)
 
   private def inside(value: AssignRhs, names: Set[String]): AssignRhs = value match
@@ -68,6 +72,7 @@ private[compiler] object UnusedVars:
     case Stmt.Match(_, branches, _)      => branches.map(_._2)
     case Stmt.Subshell(body, _)          => List(body)
     case Stmt.Group(body, _)             => List(body)
+    case Stmt.Trap(action, _)            => List(action)
     case _                               => Nil
 
   /** An assignment also sets `$?` to 0, which counts if the next statement uses it, or if the list ends there. */

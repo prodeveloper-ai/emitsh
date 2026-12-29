@@ -14,6 +14,7 @@ import emitsh.ast.*
   *   get names of their own, so there one of the environment never is one of them
   * @param hidesPipes whether the shell reports only the last command of a pipe
   * @param forAnyCaller whether other shell scripts call the functions, with whatever arguments
+  * @param outside where statements stand that are in no function, for the errors
   */
 private[compiler] final class Statements(
     function: Option[FnDef],
@@ -21,8 +22,9 @@ private[compiler] final class Statements(
     forAnyCaller: Boolean,
     functions: Functions,
     errors: ListBuffer[ScriptError],
+    outside: String = "script:main",
 ):
-  private val context = function.fold("script:main")(fn => s"fn:${fn.name}")
+  private val context = function.fold(outside)(fn => s"fn:${fn.name}")
 
   private type Handle = (String, ScopeId)
 
@@ -36,6 +38,7 @@ private[compiler] final class Statements(
     * @param foreign those that a shell around this subshell has started, which alone can wait for them
     * @param repeated what the loops around the statement define anywhere: it is there from their second turn on
     * @param canReturn whether the statement is in a function, and not in a subshell inside it, which is a shell of its own
+    * @param inTrap whether it is in the action of a trap, which runs when a signal comes, wherever the script is then
     */
   private final case class State(
       visible: Map[Handle, Int] = Map.empty,
@@ -46,6 +49,7 @@ private[compiler] final class Statements(
       foreign: Set[Handle] = Set.empty,
       repeated: Set[String] = Set.empty,
       canReturn: Boolean = false,
+      inTrap: Boolean = false,
   )
 
   /** A text that is being checked: how many loops are around the definition of its variable, and around the check. */
@@ -60,25 +64,72 @@ private[compiler] final class Statements(
 
   def check(stmts: List[Stmt]): Unit =
     function.foreach(arguments(_, stmts))
+    traps(stmts)
     block(stmts, State(canReturn = function.isDefined))
+
+  /** The action of a trap runs between any two commands, so what it takes for granted must hold at all times. */
+  private def traps(body: List[Stmt]): Unit =
+    // The variable holds a text while it is checked. The first value of a variable is checked before there can be a trap that
+    // reads it, except in a loop, which comes there again, and in a function, which can be called again.
+    val inLoops = Tree.all(body).flatMap:
+      case Stmt.While(_, inside, _)          => inside
+      case Stmt.Until(_, inside, _)          => inside
+      case Stmt.ForIn(_, _, _, inside, _, _) => inside
+      case _                                 => Nil
+    val checked = Tree.all(body).collect { case Stmt.Reassign(name, _, _: AssignRhs.ParseNumRhs) => name }.toSet ++
+      Tree.all(if function.isEmpty then inLoops.toList else body).collect {
+        case Stmt.Assign(name, _, _: AssignRhs.ParseNumRhs, _) => name
+      }
+    for case Stmt.Trap(action, _) <- Tree.all(body) do
+      val nodes = Tree.all(action).toList
+      val read  = nodes.collect:
+        case WordPart.VarRef(name, _)  => name
+        case ArithExpr.VarRef(name, _) => name
+      for name <- read.distinct if checked(name) do
+        error(
+          ErrorCode.UncheckedNumRead,
+          s"the trap reads \"$name\", and the script gives it a number with parseNum. The signal can come while \"$name\" holds the text " +
+            "that is not checked yet, and Bash runs the commands in a text that it calculates with",
+          s"Check the text in a variable of its own, as in val checked = define(\"checked\", parseNum(...) orElse exit(1)), and then " +
+            s"write $name := checked.",
+        )
+      val argument = nodes.collectFirst:
+        case WordPart.SpecialParam(symbol, _) if isArgument(symbol)  => symbol
+        case ArithExpr.SpecialParam(symbol, _) if isArgument(symbol) => symbol
+        case ArgItem.AllPositional                                   => "@"
+      for symbol <- argument do
+        error(
+          ErrorCode.CrossScopeVarLeak,
+          s"a trap uses $$$symbol. It runs wherever the script is when the signal comes, and in a function $$$symbol is about the " +
+            "arguments of that function",
+          "Give the value to a variable with define before the trap, and use the variable in it.",
+        )
+      for call <- moves(action) do
+        error(
+          ErrorCode.InvalidControlFlow,
+          s"$call in a trap would change the arguments of whatever is running when the signal comes",
+          "Set a variable in the trap, and let the script look at it and move its arguments itself.",
+        )
+
+  private def moves(body: List[Stmt]): Option[String] = Tree.all(body).collectFirst:
+    case Stmt.Shift(_)                                                  => "shift"
+    case Stmt.SetPositional(_)                                          => "setArgs"
+    case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("shift") => "cmd(\"shift\")"
+    case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("set") && setsArguments(Invocation.of(cmd).args) =>
+      "cmd(\"set\", ...)"
 
   /** `$1` is the first argument of the function and not of the script, and stays the parameter only while nothing moves it. */
   private def arguments(fn: FnDef, body: List[Stmt]): Unit =
-    val moves = Tree.all(body).collectFirst:
-      case Stmt.Shift(_)                                                  => "shift"
-      case Stmt.SetPositional(_)                                          => "setArgs"
-      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("shift") => "cmd(\"shift\")"
-      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("set") && setsArguments(Invocation.of(cmd).args) =>
-        "cmd(\"set\", ...)"
+    val moved = moves(body)
     if !fn.takesMore then
       if fn.fixedArity > 0 then
-        for call <- moves do
+        for call <- moved do
           error(
             ErrorCode.InvalidControlFlow,
             s"$call changes what $$1 is, and this function has its parameters there: a parameter that is a number could become any text",
             "Write the function with shFnVarargs, whose parameters stay as they are, or go through allArgs with forEach.",
           )
-      else if moves.isEmpty then
+      else if moved.isEmpty then
         val used = Tree.all(body).collectFirst:
           case WordPart.SpecialParam(symbol, None) if isArgument(symbol)  => symbol
           case ArithExpr.SpecialParam(symbol, None) if isArgument(symbol) => symbol
@@ -147,12 +198,14 @@ private[compiler] final class Statements(
       if !before.canReturn then
         error(
           ErrorCode.InvalidControlFlow,
-          if function.isEmpty then
+          if before.inTrap then
+            "returnCode stands in a trap, which belongs to no function: it runs wherever the script is when the signal comes"
+          else if function.isEmpty then
             "returnCode stands outside of a shell function, where the shells do not agree on what it does"
           else
             "returnCode stands in a subshell, which is a copy of the shell and cannot end the function outside of it"
           ,
-          if function.isEmpty then "Write exit to end the script."
+          if before.inTrap || function.isEmpty then "Write exit to end the script."
           else "Write exit to end the subshell. The function then ends with that status, if it is not 0.",
         )
       before
@@ -212,7 +265,20 @@ private[compiler] final class Statements(
       words(redirects, before)
       block(body, before)
       before
-    case Stmt.Wait(pids) =>
+    case Stmt.TempDir(_, name, scopeId) =>
+      if !names.add(name) then
+        once(
+          ErrorCode.DuplicateLocalVar,
+          s"mktempDir makes the variable \"$name\", and there is one of that name, also if it is in another block",
+          "Give each folder a prefix of its own. If one folder is enough, make it once and use names inside it, as in tmp / \"a\".",
+        )
+      if function.isEmpty && changed(name) then taken(name)
+      declared(name, scopeId, before.copy(unchecked = before.unchecked - name))
+    case Stmt.Trap(action, _) =>
+      block(action, before.copy(outside = before.loops, canReturn = false, inTrap = true))
+      before
+    case Stmt.ResetTrap(_) => before
+    case Stmt.Wait(pids)   =>
       words(pids, before)
       for case WordPart.VarRef(name, Some(owner)) <- pids.flatMap(_.parts) if before.foreign((name, owner)) do
         error(
@@ -245,6 +311,7 @@ private[compiler] final class Statements(
       case Stmt.SaveLastStatus(name, _, true) => name
       case Stmt.Background(_, name, _)        => name
       case Stmt.ForIn(name, _, _, _, _, _)    => name
+      case Stmt.TempDir(_, name, _)           => name
     before.copy(loops = before.loops + 1, repeated = before.repeated ++ again)
 
   /** `break` and `continue` leave as many loops as `levels` says, `continue` all but the body of the last. */
@@ -253,6 +320,8 @@ private[compiler] final class Statements(
     val here  = before.loops - before.outside
     if count < 1 || count > here then
       val around = here match
+        case 0 if before.inTrap =>
+          "it stands in a trap, which belongs to no loop: it runs wherever the script is when the signal comes"
         case 0 if before.outside > 0 =>
           "there is no loop around it inside the subshell, and a subshell cannot leave a loop outside of it"
         case 0 => "there is no loop around it"
@@ -261,7 +330,9 @@ private[compiler] final class Statements(
       error(
         ErrorCode.InvalidControlFlow,
         s"$call${levels.fold("")(n => s"($n)")} cannot leave a loop here: $around",
-        if here == 0 && function.isDefined then
+        if here == 0 && before.inTrap then
+          "Write exit to end the script. To leave a loop, set a variable in the trap, and ask for it in the condition of the loop."
+        else if here == 0 && function.isDefined then
           "Write it inside the body of a loop. A function cannot leave a loop around its call: give a status back with returnCode, and " +
             "ask for it there with when(succeeds(...))."
         else if here == 0 then "Write it inside the body of a loop, or use exit to end the script."
@@ -406,10 +477,11 @@ private[compiler] final class Statements(
     case Stmt.Group(inside, redirects)      => commandsOf(inside, prints && !printsElsewhere(redirects))
     case Stmt.Assign(_, _, value, _)        => commandsOf(fallbackOf(value), prints)
     case Stmt.Reassign(_, _, value)         => commandsOf(fallbackOf(value), prints)
-    case Stmt.SaveLastStatus(_, _, _) | Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_) |
-        Stmt.SetPositional(_) | Stmt.ExecRedirects(_) | Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(
-          _
-        ) => Nil
+    case Stmt.Trap(action, _)               => commandsOf(action, prints)
+    case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_) | Stmt.SaveLastStatus(_, _, _) => Nil
+    case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_)   => Nil
+    case Stmt.SetPositional(_) | Stmt.ExecRedirects(_)                            => Nil
+    case Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_)         => Nil
 
   private def loopOf(cond: Cond, body: List[Stmt], prints: Boolean): List[Ran] = asked(cond, prints) :::
     commandsOf(body, prints)
@@ -620,6 +692,13 @@ private[compiler] final class Statements(
         s"exit status $code is outside 0 to 255, the range the shell has",
         "Compute a status in that range before it is passed to exit or returnCode.",
       )
+
+  /** Whether the shell surely leaves the script, the function or the loop, also when Bash skips a statement because of a division by
+    * zero in it, and all that follows as well.
+    */
+  def surelyEnds(stmts: List[Stmt]): Boolean = terminates(stmts) &&
+    !Tree.all(stmts).exists { case division: ArithExpr.BinOp => isUncertain(division); case _ => false } &&
+    Tree.calls(stmts).forall(divides(_).isEmpty)
 
   /** Whether the shell surely leaves the script, the function or the loop at the end of these statements. */
   private def terminates(stmts: List[Stmt]): Boolean = stmts.lastOption.exists:

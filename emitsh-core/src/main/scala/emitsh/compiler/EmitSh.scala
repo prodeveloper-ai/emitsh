@@ -1,7 +1,7 @@
 package emitsh.compiler
 
 import scala.collection.mutable.ListBuffer
-import emitsh.ast.{CompilationUnit, FnDef, Stmt}
+import emitsh.ast.{AndOr, CompilationUnit, FnDef, Stmt}
 import emitsh.target.{Capability, CapSpec, ShellTarget, TargetId}
 
 object EmitSh:
@@ -34,12 +34,18 @@ object EmitSh:
             "with define."
         )
 
-/** A unit as the stages hand it on. `exports` are the functions that a library is for, and None for a script. */
+/** What a script asks its host for one of its capabilities before it begins. */
+private[compiler] final case class StartupCheck(capability: String, commands: AndOr)
+
+/** A unit as the stages hand it on. `exports` are the functions that a library is for, and None for a script. `checks` are those of
+  * the capabilities, if the author wants them.
+  */
 private[compiler] final case class LinkedScript(
     targetId: TargetId,
     caps: CapSpec[?],
     main: List[Stmt],
     functions: Functions,
     exports: Option[List[FnDef]],
+    checks: List[StartupCheck],
 ):
   def isLibrary: Boolean = exports.isDefined

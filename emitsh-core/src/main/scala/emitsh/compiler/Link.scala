@@ -1,8 +1,10 @@
 package emitsh.compiler
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import emitsh.ast.*
+import emitsh.target.{CapEntry, CapSpec}
 
 /** The functions of a unit, each name once, helpers before those that call them. A call leads to a function by its name, as in
   * the shell: a `def` in Scala makes the same function anew at every use.
@@ -37,11 +39,33 @@ private[compiler] object Link:
   def apply(unit: CompilationUnit[?, ?], config: CompileConfig, errors: ListBuffer[ScriptError]): LinkedScript =
     unit match
       case script: Script[?, ?] =>
-        val extra     = if config.deadCodeElimination.contains(false) then script.extraFns else Nil
-        val functions = link(Tree.calls(script.main) ::: extra, errors)
-        LinkedScript(script.targetId, script.caps, script.main, functions, exports = None)
+        val extra  = if config.deadCodeElimination.contains(false) then script.extraFns else Nil
+        val roots  = Tree.calls(script.main) ::: extra
+        val checks = if config.emitCapabilityGuard then startupChecks(script.caps, roots) else Nil
+        LinkedScript(
+          script.targetId,
+          script.caps,
+          script.main,
+          link(roots ::: Tree.calls(checks.map(_.commands)), errors),
+          exports = None,
+          checks,
+        )
       case library: Library[?, ?] =>
-        LinkedScript(library.targetId, library.caps, Nil, link(library.exports, errors), Some(library.exports))
+        LinkedScript(library.targetId, library.caps, Nil, link(library.exports, errors), Some(library.exports), Nil)
+
+  /** The checks of all capabilities of the script and of its functions, each once. A check can call functions, and those can need
+    * other capabilities. They are sorted by what the script will hold, because a set has no order.
+    */
+  private def startupChecks(caps: CapSpec[?], roots: List[FnDef]): List[StartupCheck] =
+    def checks(entries: Iterable[CapEntry]): Map[(String, String), StartupCheck] = entries.flatMap(entry =>
+      entry.startupCheck.map(commands => (entry.id, Render.commands(commands)) -> StartupCheck(entry.id, commands))
+    ).toMap
+    @tailrec
+    def collect(known: Map[(String, String), StartupCheck]): Map[(String, String), StartupCheck] =
+      val functions = link(roots ::: Tree.calls(known.values.map(_.commands).toList), ListBuffer.empty)
+      val all       = checks(functions.inOrder.flatMap(_.caps.entries)) ++ known
+      if all.size == known.size then known else collect(all)
+    collect(checks(caps.entries)).toList.sortBy(_._1).map(_._2)
 
   /** How a function was found. A `def` that calls itself makes another function at every call, without end. */
   private final class Found(val fn: FnDef, val caller: Option[Found]):

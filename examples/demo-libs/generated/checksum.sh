@@ -21,7 +21,7 @@ checksum_verify() {
   _checksum_verify_now=$(checksum_of "$1") || return 1
   _checksum_verify_note=$(checksum_note_of "$1") || return 1
   _checksum_verify_saved=''
-  IFS= read -r _checksum_verify_saved <"$_checksum_verify_note" || return
+  IFS= read -r _checksum_verify_saved <"$_checksum_verify_note" || return "$?"
   if [ "$_checksum_verify_now" != "$_checksum_verify_saved" ]; then
     return 1
   fi

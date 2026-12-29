@@ -185,16 +185,16 @@ object FunctionGoldens:
         |git_require_clean() {
         |  _git_require_clean_dir=$(git_root "$1") || return 1
         |  if ! git -C "$_git_require_clean_dir" diff --quiet; then
-        |    printf '%s\n' "$_git_require_clean_dir has changes" >&2 || return
+        |    printf '%s\n' "$_git_require_clean_dir has changes" >&2 || return "$?"
         |    return 2
         |  fi
         |}
         |
         |log() {
         |  _log_1=$1
-        |  shift || return
+        |  shift || return "$?"
         |  for _log_line in "$@"; do
-        |    printf '%s: %s\n' "$_log_1" "$_log_line" >&2 || return
+        |    printf '%s: %s\n' "$_log_1" "$_log_line" >&2 || return "$?"
         |  done
         |}
         |""".stripMargin

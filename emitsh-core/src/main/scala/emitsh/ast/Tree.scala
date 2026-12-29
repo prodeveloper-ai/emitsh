@@ -33,6 +33,8 @@ private[emitsh] object Tree:
     case Stmt.Shift(count)                           => count.toList
     case Stmt.SetPositional(args)                    => args
     case Stmt.ExecRedirects(redirects)               => redirects
+    case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_)   => Nil
+    case Stmt.Trap(action, _)                        => action
     case Stmt.Break(_) | Stmt.Continue(_)            => Nil
     case Stmt.Exit(code)                             => code.toOption.toList
     case Stmt.Return(code)                           => code.toOption.toList
@@ -101,4 +103,5 @@ private[emitsh] object Tree:
     case Stmt.SaveLastStatus(name, scopeId, true) => (name, scopeId)
     case Stmt.ForIn(name, scopeId, _, _, _, _)    => (name, scopeId)
     case Stmt.Background(_, name, scopeId)        => (name, scopeId)
+    case Stmt.TempDir(_, name, scopeId)           => (name, scopeId)
   }.toList

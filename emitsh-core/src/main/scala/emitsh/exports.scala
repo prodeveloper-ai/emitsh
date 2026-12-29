@@ -26,5 +26,6 @@ export emitsh.dsl.{subshell, group, background, waitFor, shift, setArgs}
 export emitsh.dsl.{Redirect, execRedirects, hereDocLiteral, hereDocExpanded}
 export emitsh.dsl.{readLine, readLineRaw, defineRead, defineReadRaw, whileRead, whileReadRaw}
 export emitsh.dsl.{cmd, cd, pwd, dirname, basename, printf, echo, trueCmd, falseCmd, commandCheck}
-export emitsh.ast.{CompilationUnit, Script, Library}
+export emitsh.dsl.{onTrap, resetTrap, mktempDir}
+export emitsh.ast.{CompilationUnit, Script, Library, Signal}
 export emitsh.compiler.{EmitSh, CompileConfig, ProtectiveOptions, ErrorCode, AuditRule, ScriptError, Nel}

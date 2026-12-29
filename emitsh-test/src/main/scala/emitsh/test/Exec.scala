@@ -6,6 +6,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.Comparator
 import java.util.concurrent.TimeUnit
 import scala.util.Using
+import emitsh.ast.Signal
 
 /** What a run of a program gave back, and the calls of its stubs in the order they started. */
 final case class ExecResult(exitCode: Int, stdout: String, stderr: String, stubInvocations: List[StubInvocation] = Nil)
@@ -24,7 +25,14 @@ private[test] object Exec:
     synchronized(Files.write(file, text.getBytes(UTF_8)))
     Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"))
 
-  def run(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
+  /** `during` gets the process while it runs. */
+  def run(
+      command: List[String],
+      cwd: Path,
+      env: Map[String, String],
+      stdin: String,
+      during: Running => Unit = _ => (),
+  ): ExecResult =
     TempDir("emitsh-io") { io =>
       val (in, out, err) = (io.resolve("in"), io.resolve("out"), io.resolve("err"))
       Files.write(in, stdin.getBytes(UTF_8))
@@ -35,6 +43,29 @@ private[test] object Exec:
         .redirectError(err.toFile)
       env.foreach((name, value) => builder.environment().put(name, value))
       val process = synchronized(builder.start())
+      def send(signal: String): Unit =
+        val _ = run(List("kill", s"-$signal", process.pid.toString), cwd, Map.empty, "")
+      try
+        during(Running(
+          List(out, err),
+          () => process.isAlive,
+          (signal, to) =>
+            if signal == Signal.QUIT then
+              throw IllegalArgumentException(
+                "QUIT does not reach a script that Java starts on this machine: Java holds that signal back for itself, and for " +
+                  "what it starts. Run the test through ci/run-matrix.sh."
+              )
+            if to == SignalTo.Group then
+              throw IllegalArgumentException(
+                "a signal goes to the whole process group only in a container, where it can reach nothing but the script. Run the test " +
+                  "through ci/run-matrix.sh, or send the signal to the shell alone."
+              )
+            send(signal.toString)
+        ))
+      catch
+        case failure: Throwable =>
+          process.destroyForcibly().waitFor()
+          throw failure
       if !process.waitFor(TimeLimitSeconds, TimeUnit.SECONDS) then
         process.destroyForcibly().waitFor()
         throw AssertionError(s"no end after $TimeLimitSeconds s: ${command.mkString(" ")}")

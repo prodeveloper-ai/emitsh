@@ -1,5 +1,7 @@
 package emitsh.compiler
 
+import scala.annotation.tailrec
+import scala.collection.mutable
 import emitsh.ast.*
 
 /** Stage 2: rewrites what the target shell cannot take as it was written.
@@ -9,7 +11,23 @@ import emitsh.ast.*
   */
 private[compiler] object Transform:
   def apply(script: LinkedScript): Hygienic =
-    Hygienic(script.main, script.functions.inOrder.map(fn => HygienicFn(fn, new Prefixed(fn).statements(fn.body))))
+    val functions = script.functions.inOrder.map(fn => HygienicFn(fn, new Prefixed(fn).statements(fn.body)))
+    Hygienic(script.main, functions, tempDirs(script.main, functions))
+
+  /** The temporary folders in the order in which the script makes them: where it calls a function, those of the function come. */
+  private def tempDirs(main: List[Stmt], functions: List[HygienicFn]): List[Stmt.TempDir] =
+    val bodies = functions.map(f => f.fn.name -> f.body).toMap
+    val seen   = mutable.Set.empty[String]
+    def bodyOnce(fn: FnDef): List[Stmt] = if seen.add(fn.name) then bodies.getOrElse(fn.name, Nil) else Nil
+    @tailrec
+    def dirs(left: List[Node], found: List[Stmt.TempDir]): List[Stmt.TempDir] = left match
+      case Nil                             => found.reverse
+      case (dir: Stmt.TempDir) :: rest     => dirs(rest, dir :: found)
+      case (call: Pipeline.CallFn) :: rest => dirs(Tree.children(call) ::: bodyOnce(call.fn) ::: rest, found)
+      case node :: rest                    => dirs(Tree.children(node) ::: rest, found)
+    val made = dirs(main, Nil)
+    // Those of functions that nothing calls, which an author can ask for.
+    made ::: dirs(functions.flatMap(f => bodyOnce(f.fn)), Nil)
 
   /** What the variable of a function is called in the shell. */
   def nameOf(fn: FnDef, variable: String): String = s"_${fn.name}_$variable"
@@ -21,7 +39,11 @@ private[compiler] object Transform:
       (if scopes(scope) then nameOf(fn, name) else name, scope)
 
 /** The statements of a unit with the names that the shell will see. */
-private[compiler] final case class Hygienic(main: List[Stmt], functions: List[HygienicFn]):
+private[compiler] final case class Hygienic(
+    main: List[Stmt],
+    functions: List[HygienicFn],
+    tempDirs: List[Stmt.TempDir]
+):
   def bodies: List[List[Stmt]] = main :: functions.map(_.body)
 
 private[compiler] final case class HygienicFn(fn: FnDef, body: List[Stmt])

@@ -31,6 +31,30 @@ object ShRunner:
       runFile(file.toString, shell, Files.createDirectory(dir.resolve("work")), args, env, stdin, stubs)
     }
 
+  /** Runs a script as [[runScript]] does, and calls `during` while it runs, to send it signals:
+    * {{{
+    *   val result = ShRunner.runWhile(script, shell): running =>
+    *     running.awaitOutput("ready")
+    *     running.send(Signal.INT, SignalTo.Group)
+    *   assert(result.exitCode == 130)
+    * }}}
+    * The result is what the script has done until its end. If `during` fails, the script is killed.
+    */
+  def runWhile(
+      script: Script[?, ?],
+      shell: Shell,
+      args: List[String] = Nil,
+      env: Map[String, String] = Map.empty,
+      stdin: String = "",
+      stubs: Map[String, String] = Map.empty,
+      config: CompileConfig = CompileConfig.default,
+  )(during: Running => Unit): ExecResult =
+    TempDir("emitsh run") { dir =>
+      val file = write(dir.resolve("script.sh"), HostAssert.assertCompiles(script, config))
+      val work = Files.createDirectory(dir.resolve("work"))
+      withStubs(stubs, shell, env)(shell.runWhile(file.toString :: args, work, _, stdin)(during))
+    }
+
   /** Runs one function with these arguments, in a script of `target` that holds nothing but the function, those that it calls, and
     * the call. The result is what the function prints and the status that it ends with.
     *
@@ -79,8 +103,13 @@ object ShRunner:
       env: Map[String, String] = Map.empty,
       stdin: String = "",
       stubs: Map[String, String] = Map.empty,
+  ): ExecResult = withStubs(stubs, shell, env)(shell.run(file :: args, cwd, _, stdin))
+
+  /** Calls `start` with an environment in which the stubs take the place of the programs. */
+  private def withStubs(stubs: Map[String, String], shell: Shell, env: Map[String, String])(
+      start: Map[String, String] => ExecResult
   ): ExecResult =
-    if stubs.isEmpty then shell.run(file :: args, cwd, env, stdin)
+    if stubs.isEmpty then start(env)
     else
       stubs.keys.toList.sorted.foreach(checkStub(_, shell))
       TempDir("emitsh-stubs") { dir =>
@@ -89,7 +118,7 @@ object ShRunner:
         for (name, body) <- stubs do
           writeProgram(programs.resolve(name), stub(name, body, calls))
         val path = s"$programs:${env.getOrElse("PATH", shell.searchPath)}"
-        shell.run(file :: args, cwd, env + ("PATH" -> path), stdin).copy(stubInvocations = invocations(calls))
+        start(env + ("PATH" -> path)).copy(stubInvocations = invocations(calls))
       }
 
   /** Writes a file that can be run as a program. Tests that run at the same time do not disturb it. */

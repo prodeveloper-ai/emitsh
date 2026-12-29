@@ -21,7 +21,8 @@ class CompileSuite extends AnyFunSuite:
     TempDir("emitsh-golden") { dir =>
       // `commands` has what ShellCheck suspects, on purpose: a redirection order, a program called `if`, a
       // printf without values. And it advises against `read` without -r, which readLineRaw is for. ExecutionSuite and ShRunnerSuite run these forms.
-      val scripts = Goldens.all.filterNot(g => Set("commands", "reading with backslashes")(g.name))
+      // It does not look into the text of a trap for the first value of a variable.
+      val scripts = Goldens.all.filterNot(g => Set("commands", "reading with backslashes", "traps")(g.name))
       for (dialect, chosen) <- scripts.groupBy(g => if g.shell.contains("target=bash") then "bash" else "sh") do
         val files = chosen.map(g => Files.write(dir.resolve(s"${g.name}.sh"), g.shell.getBytes("UTF-8")))
         val found = ShellCheck.check(dialect, files*).get

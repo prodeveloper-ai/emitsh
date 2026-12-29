@@ -43,6 +43,18 @@ class TargetSuite extends AnyFunSuite, CompileChecks:
       "with capabilities externalcaller.Timeout"
     )
 
+  test("PR-5, FR-28: mktempDir is there only for a target that declares mktemp"):
+    refuses("Target.Posix2017.script { mktempDir(\"work\") }")(
+      "requires target emitsh.Posix2017 with capabilities emitsh.Mktemp",
+      "opt in with withCaps",
+    )
+    refuses("Target.Bash32.withCaps(timeout).script { mktempDir(\"work\") }")("with capabilities emitsh.Mktemp")
+    refuses("Target.Posix2017.script { onTrap(Signal.INT) { mktempDir(\"work\") } }")("capabilities emitsh.Mktemp")
+    refuses("Target.Posix2017.shFn0[Str](\"f\") { mktempDir(\"work\") }")("with capabilities emitsh.Mktemp")
+    accepts("Target.Posix2017.withCaps(Caps.mktemp).script { mktempDir(\"work\") }")
+    accepts("Target.Bash32.withCaps(timeout & Caps.mktemp).script { mktempDir(\"work\") }")
+    accepts("Target.Posix2017.withCaps(Caps.mktemp).shFn0[Str](\"f\") { mktempDir(\"work\") }")
+
   test("PR-5: capabilities add up"):
     accepts("""Target.Bash32.withCaps(Caps.mktemp & timeout).script {
       summon[Builder[Posix2017, Mktemp]]

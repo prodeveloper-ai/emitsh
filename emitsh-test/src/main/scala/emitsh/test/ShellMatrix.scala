@@ -23,6 +23,13 @@ final case class Shell(
   def run(args: List[String], cwd: Path, env: Map[String, String] = Map.empty, stdin: String = ""): ExecResult =
     exec(program ++ args, cwd, env, stdin)
 
+  /** The same, with a look at the shell while it runs. */
+  private[test] def runWhile(args: List[String], cwd: Path, env: Map[String, String], stdin: String)(
+      during: Running => Unit
+  ): ExecResult = container match
+    case None    => Exec.run(program ++ args, cwd, env, stdin, during)
+    case Some(c) => ContainerJobs.of(c).run(program ++ args, cwd, env, stdin, Some(during))
+
   /** The version the shell reports, when the matrix pins one. */
   def reportedVersion: Option[String] =
     versionProbe.map((probe, _) =>

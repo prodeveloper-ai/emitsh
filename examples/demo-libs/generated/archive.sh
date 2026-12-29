@@ -10,9 +10,9 @@ archive_pack() {
   _archive_pack_file="$_archive_pack_dir/$3.tar"
   _archive_pack_tmp="$_archive_pack_dir/.$3.part"
   if ! tar -cf - -C "$1" . >"$_archive_pack_tmp"; then
-    rm -f -- "$_archive_pack_tmp" || return
+    rm -f -- "$_archive_pack_tmp" || return "$?"
     return 1
   fi
-  mv -f -- "$_archive_pack_tmp" "$_archive_pack_file" || return
+  mv -f -- "$_archive_pack_tmp" "$_archive_pack_file" || return "$?"
   printf '%s\n' "$_archive_pack_file"
 }

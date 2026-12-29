@@ -42,15 +42,41 @@ private[test] final class ContainerJobs(container: Container):
       )
       waiting.values.foreach(_.completeExceptionally(gone))
 
-  def run(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
+  /** `during` gets the command while it runs. */
+  def run(
+      command: List[String],
+      cwd: Path,
+      env: Map[String, String],
+      stdin: String,
+      during: Option[Running => Unit] = None,
+  ): ExecResult =
     TempDir("emitsh-io") { io =>
       val (in, out, err) = (io.resolve("in"), io.resolve("out"), io.resolve("err"))
       Files.write(in, stdin.getBytes(UTF_8))
       val id  = numbers.incrementAndGet().toString
-      val job = Files.write(io.resolve("job"), text(id, command, cwd, env, in, out, err).getBytes(UTF_8))
+      val pid = io.resolve("pid")
+      // The shell that writes its number becomes the command, so the number stays that of the command, and of its process group.
+      val started =
+        if during.isEmpty then command else List("sh", "-c", "echo $$ >\"$0\" && exec \"$@\"", pid.toString) ++ command
+      val job = Files.write(io.resolve("job"), text(id, started, cwd, env, in, out, err).getBytes(UTF_8))
       val end = CompletableFuture[Int]()
       waiting.put(id, end)
       submit(job)
+      for observe <- during do
+        def number() =
+          if Files.exists(pid) then Some(Files.readString(pid)).filter(_.endsWith("\n")).map(_.trim) else None
+        val running = Running(
+          List(out, err),
+          () => !end.isDone,
+          (signal, to) => ContainerJobs.signal(container, command, number(), signal.toString, to)
+        )
+        try observe(running)
+        catch
+          case failure: Throwable =>
+            if !end.isDone && number().isDefined then
+              try ContainerJobs.signal(container, command, number(), "KILL", SignalTo.Group)
+              catch case _: AssertionError => () // It has ended in the meantime.
+            throw failure
       val status =
         try end.get(Exec.TimeLimitSeconds, TimeUnit.SECONDS)
         catch
@@ -94,3 +120,31 @@ private[test] object ContainerJobs:
 
   def of(container: Container): ContainerJobs =
     open.synchronized(open.getOrElseUpdate(container, ContainerJobs(container)))
+
+  /** Signals have jobs of their own: all others may be waiting for one. */
+  private val signals = TrieMap.empty[Container, ContainerJobs]
+
+  /** Sends a signal to a command that [[run]] has started. The number of a process that has ended can go to another one, so this looks
+    * whether the process still is that command.
+    */
+  private def signal(
+      container: Container,
+      command: List[String],
+      pid: Option[String],
+      signal: String,
+      to: SignalTo
+  ): Unit =
+    val number = pid.filter(
+      _.matches("[1-9][0-9]*")
+    ).filter(_ != "1").getOrElse(throw AssertionError("the script has not started yet"))
+    val script =
+      """case $(tr '\0' ' ' <"/proc/$1/cmdline") in "$2 "*) kill "-$3" "$4$1" ;; *) exit 1 ;; esac"""
+    val jobs = signals.synchronized(signals.getOrElseUpdate(container, ContainerJobs(container)))
+    val sent = jobs.run(
+      List("sh", "-c", script, "sh", number, command.mkString(" "), signal, if to == SignalTo.Group then "-" else ""),
+      Path.of("/"),
+      Map.empty,
+      "",
+    )
+    if sent.exitCode != 0 then
+      throw AssertionError(s"the script had ended before it got $signal: ${command.mkString(" ")}\n${sent.stderr}")

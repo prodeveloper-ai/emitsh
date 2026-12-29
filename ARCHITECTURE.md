@@ -602,7 +602,7 @@ enum Stmt:
   case Source(path: Word)                                     // . "$path" (IR-2)
   case Trap(action: List[Stmt], signals: List[Signal])        // FR-15
   case ResetTrap(signals: List[Signal])                       // trap - SIGNAL
-  case RegisterTempCleanup(varName: String, ownerScopeId: ScopeId) // FR-28 / AR-8
+  case TempDir(prefix: String, name: String, scopeId: ScopeId) // FR-28 / AR-8
   case Break(levels: Option[Int])
   case Continue(levels: Option[Int])
   case Exit(code: Either[Int, Word])                          // Left = checked host Int (SR-9)
@@ -848,9 +848,12 @@ type would report the overloads in place of the reason.
   `basename(p): Command[Str]` (both emit `--`), and `printf` / `echo` (output
   helpers lower to `printf`, never shell `echo`).
 - **Portable temp directory (`FR-28`):** `mktempDir(prefix: String)(using
-  Builder[Posix2017, Mktemp]): Var[Path]` validates `prefix` (no `/` or
-  whitespace), emits `mktemp -d "${TMPDIR:-/tmp}/prefix.XXXXXX"`, and records
-  `RegisterTempCleanup`.
+  Builder[Posix2017, Mktemp]): Var[Path]` takes a `prefix` of ASCII letters,
+  digits, `.`, `_` and `-`, because Stage 4 writes it into a `case` pattern as
+  well, and emits one `Stmt.TempDir`. The variable is `tmp_<prefix>`, with `_`
+  for each `.` and `-`. One node, and not an assignment with a separate mark, so
+  that Stage 4 can remember the folder in the very command that makes it: a
+  signal between two commands would leave the folder behind.
 - **Parameter expansions (`FR-4`, `SR-7`):** Read-only methods on `ParamRef[+A]`
   (`orDefault`, `orDefaultUnset`, `orFail` preserving `A`; `alt`, `stripPrefix`,
   `stripLongestPrefix`, `stripSuffix`, `stripLongestSuffix` returning
@@ -883,7 +886,7 @@ type would report the overloads in place of the reason.
   `0..9`, and `Bash32`-gated `hereString`, `procSubIn`, `procSubOut` for
   `done < <(...)` loops); `breakLoop`, `continueLoop`; `shift`, `setArgs`;
   `background("job", andOr)` returning a typed `Var[Num]` PID handle (`FR-2`),
-  `waitFor`; `onTrap(Signal.*)` / `resetTrap` for `Signal` (`EXIT`, `INT`, `TERM`,
+  `waitFor`; `onTrap(first, more*)(body)` / `resetTrap` for `Signal` (`EXIT`, `INT`, `TERM`,
   `HUP`, `QUIT`); `EnvVar.:=`, `exportVar` (on `EnvVar[A]` and script-level
   `Var[A]`), `unsetEnv(e: EnvVar[A])`, `exit`, `returnCode`. The redirections of
   a compound statement stand in its first parameter list, and those of `forEach`
@@ -1024,9 +1027,10 @@ CompilationUnit[T, C] + CompileConfig
   ▼  Stage 2: Hygiene, Trap Synthesis & DCE Planning (transform.scala)
      - POSIX.1-2017 fns (even inside Bash scripts): prefix locals as _${fnName}_${varName} (AR-4)
      - Bash 3.2+ fns: mark Assign, ArrayDecl, ForIn, and Background locals for split `local` (FR-22)
-     - Synthesize AR-8 cleanup handler & EXIT/INT/TERM traps for RegisterTempCleanup nodes
+     - List the TempDir nodes in the order in which the script makes the folders (AR-8);
+       Stage 4 writes the cleanup and its traps from that list (Startup.scala)
      - Identify unused side-effect-free Assigns with zero reads or writes
-       (Reassign/ReadInto/ExportVar/RegisterTempCleanup) and no Capture/RawExpr/
+       (Reassign/ReadInto/ExportVar) and no Capture/RawExpr/
        AssignDefault/OrFail; apply pruning only after Stage 3 finishes verification
   │
   ▼  Stage 3: Static Verification & Audits (verify.scala)
@@ -1051,7 +1055,7 @@ CompilationUnit[T, C] + CompileConfig
      functions imported into a `Bash 3.2+` script) rewrites every
      `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
      operand, `Assign`, `Reassign`, `SaveLastStatus`, `ForIn`, `ReadInto`, `Background.pidVar`,
-     and `RegisterTempCleanup` whose `ownerScopeId` is one of the function from `v`
+     and `TempDir` whose `ownerScopeId` is one of the function from `v`
      to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
      so hygiene never exports a mangled `_fn_VAR` name.
@@ -1070,57 +1074,107 @@ CompilationUnit[T, C] + CompileConfig
    - `mktempDir(prefix)` always emits `mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX"`
      (`FR-28`, never bare `mktemp -d`, `-t`, `--suffix`, or non-trailing `X`
      runs) after hygiene has renamed variables.
-   - In **Standalone Mode**, if one or more `RegisterTempCleanup(varName, scopeId)`
-     nodes exist:
-     - On `POSIX.1-2017`: pre-initialize each post-hygiene temp variable to `''`
-       at startup (preventing `set -u` failure if `INT` fires early) and
-       synthesize `_emitsh_cleanup()` removing registered vars in **reverse
-       order** with `[ -n "$_v" ] && { rm -rf -- "$_v" || :; }`, guarded by
-       `_emitsh_cleaned=0` for idempotency and ending with `:` so an empty last
-       variable never makes the cleanup helper return non-zero.
+   - In **Standalone Mode**, if one or more `TempDir` nodes exist, the script
+     remembers each folder in a variable of its own, `_emitsh_tmp_<n>`, apart from
+     the one of the author, who may give that another value. `mktemp` assigns it
+     directly, and the next command puts `$PWD` in front of a relative path, from a
+     relative `TMPDIR`, because the script may `cd` before it ends. A signal between
+     the two still finds the folder, since nothing has left the current one. The same
+     command ends the script with status 1 if `mktemp` has succeeded with an answer
+     that the cleanup would not remove, such as none: the script would write its
+     files somewhere else. Then:
+     - On `POSIX.1-2017`: pre-initialize each `_emitsh_tmp_<n>` to `''` at startup
+       (preventing `set -u` failure if `INT` fires early) and synthesize
+       `_emitsh_cleanup()`, which removes them in **reverse order**, each with
+       `case $_v in */prefix.??????) rm -rf -- "$_v" || : ;; esac`. A value that
+       is empty, or not of the form that `mktemp` makes is not removed,
+       and a failing `rm` changes no exit status. The cleanup starts with
+       `trap '' HUP INT TERM`: a second signal cannot stop it half way, nor run it
+       twice, so it needs no flag. (Without this `bash 3.2.57` leaves the folder.)
+       If the script changes `PATH`, the cleanup first gives it back the value from
+       the start, or it might not find `rm`.
      - On `Bash 3.2+`: initialize `_emitsh_tmpdirs=()`, append each created
-       dir via `_emitsh_tmpdirs+=("$var")`, and guard `_emitsh_cleanup()`
-       with `_emitsh_cleaned=0` and `${#_emitsh_tmpdirs[@]}` (e.g.,
-       `[ "${#_emitsh_tmpdirs[@]}" -gt 0 ]` or iterating from
-       `i=${#_emitsh_tmpdirs[@]}` while `[ "$i" -gt 0 ]`), using
-       `rm -rf -- "$_v" || :` and ending with `:`, because
+       dir via `_emitsh_tmpdirs+=("$var")`, and iterate in `_emitsh_cleanup()` from
+       `i=${#_emitsh_tmpdirs[@]}` while `[ "$i" -gt 0 ]`, because
        `${#_emitsh_tmpdirs[@]}` evaluates to `0` safely under `set -u` on Bash
        3.2 through 5.2 (never `[ -n "${arr[@]+x}" ]`, where an empty array
-       expands to zero words and leaves `[ -n ]`, which evaluates to true).
-     - Register three traps cleanly so `INT`/`TERM` exit with status 130/143,
-       run cleanup once, and never resume script execution across `dash`,
-       `busybox ash`, and `bash 3.2.57` (per POSIX, a signal sent only to the
-       shell process runs the trap once the current foreground command
-       completes, whereas a process-group signal interrupts both immediately):
+       expands to zero words and leaves `[ -n ]`, which evaluates to true). Until
+       then a `Bash 3.2+` script gets the POSIX form, with its limits.
+     - Register four traps so that `HUP`/`INT`/`TERM` exit with status
+       129/130/143, run cleanup once, and never resume script execution across
+       `dash`, `busybox ash`, and `bash 3.2.57` (per POSIX, a signal sent only to
+       the shell process runs the trap once the current foreground command
+       completes, whereas a process-group signal interrupts both immediately).
+       `HUP` is among them because `dash` and `busybox ash` do not run the `EXIT`
+       trap when a signal ends them, and a closed terminal is no rare end. `QUIT`
+       is left to the author: it is sent to look at what a program leaves behind.
        ```sh
        _emitsh_on_signal() {
-         _emitsh_sig=$1
          _emitsh_cleanup
-         trap - "$_emitsh_sig" EXIT
-         kill -"$_emitsh_sig" "$$"
+         trap - "$1" EXIT
+         kill -s "$1" "$$"
+         exit "$2"
        }
-       trap '_emitsh_cleanup' EXIT
-       trap '_emitsh_on_signal INT' INT
-       trap '_emitsh_on_signal TERM' TERM
+       trap _emitsh_cleanup EXIT
+       trap '_emitsh_on_signal HUP 129' HUP
+       trap '_emitsh_on_signal INT 130' INT
+       trap '_emitsh_on_signal TERM 143' TERM
        ```
-     - Across all targets, `RegisterTempCleanup` reachable inside a subshell
+       The `exit` matters for process 1 of a container, which the kernel protects
+       from its own `kill`: without it the script would go on.
+     - `bash 3.2.57` ends with status 0 at a variable that is not set, or at
+       `${x:?}`, if there is a trap for `EXIT`, and `$?` in the trap is 0 as well. A
+       script that can meet one (`Startup.marksEnd`) therefore notes its status in
+       `_emitsh_ended` where it ends by itself: in its last line, and in
+       `_emitsh_exit`, which takes the place of an `exit` whose status can be 0. The
+       trap turns a 0 without a note into 1. A script with `eval`, `.`, or a raw
+       `exit` gets no note, because these can end it in a way that Stage 4 does not see.
+     - Across all targets, `TempDir` reachable inside a subshell
        boundary (`Capture`, `Subshell`, `Background`, `Pipe`, `ProcSubIn`,
        `ProcSubOut`, directly or transitively via `CallFn`) fails Stage 3 with
        `SubshellTempDir`, because subshells reset `EXIT` traps and drop parent
        variable/array updates.
-     - Under `POSIX.1-2017`, `RegisterTempCleanup` inside a `While`/`Until`/`ForIn`
-       loop (directly or transitively via `CallFn`) or inside a `ShFn` called
-       more than once emits non-suppressible `RepeatedPosixTempDir` in Stage 3
-       advising caller-owned cleanup or targeting `Bash 3.2+` (no hidden array
-       emulation shims, `PR-6`).
+     - Under `POSIX.1-2017`, `TempDir` inside a `While`/`Until`/`ForIn`
+       loop or a `Trap` (directly or transitively via `CallFn`), inside a `ShFn`
+       called more than once, or inside one whose name a command gets, emits
+       non-suppressible `RepeatedPosixTempDir` in Stage 3
+       advising caller-owned cleanup (no hidden array emulation shims, `PR-6`).
    - In **Sourceable Library Mode** (`CR-5`), any emitted `FnDef` (exported
-     `ShFn` or transitive helper) containing `RegisterTempCleanup` or raw
-     `Stmt.Trap` / `Stmt.ResetTrap` fails Stage 3 with `TrapConflict`, because
+     `ShFn` or transitive helper) containing `TempDir`, `Stmt.Trap`,
+     `Stmt.ResetTrap`, or a `cmd("trap", ...)` that changes one fails Stage 3 with
+     `TrapConflict`, because
      a sourced library must never install or overwrite its caller's traps
      (`AR-8`, recorded in `docs/refusals.md`).
-   - Raw `Stmt.Trap` and `Stmt.ResetTrap` nodes (`FR-15`): multiple raw traps
-     on one signal, or raw traps or resets on `EXIT`/`INT`/`TERM` when
-     `RegisterTempCleanup` is active, emit `ErrorCode.TrapConflict` in Stage 3.
+   - Raw traps (`FR-15`) are `Stmt.Trap`, `Stmt.ResetTrap` and `cmd("trap", ...)`,
+     which `ast.Invocation` reads, with `INT`, `SIGINT` and `2` as one signal. Two
+     that set one signal, anywhere in the unit, or a set or reset of
+     `EXIT`/`HUP`/`INT`/`TERM` beside a `TempDir`, emit `ErrorCode.TrapConflict` in
+     Stage 3. A signal that only the running script knows counts as each of them.
+   - The action of a `Stmt.Trap` runs between any two commands of the script, also
+     inside a function and while `ParseNumRhs` checks a text. So Stage 3 refuses in
+     it: `breakLoop`, `continueLoop`, `returnCode`, `shift` and `setArgs`
+     (`InvalidControlFlow`), positional parameters (`CrossScopeVarLeak`), a variable
+     that a `parseNum` can be checking at that moment (`UncheckedNumRead`), and, in
+     an action that does not surely end the script, a call of a function with
+     variables of its own, which the signal may have interrupted
+     (`RecursivePosixLocals`).
+   - A signal with a trap interrupts `wait` in every shell, which then gives the
+     status of the signal and not that of the job; `read` in `dash` and
+     `busybox ash`, which loses lines or gives one twice, and can look like the end
+     of the input; and the opening of a named pipe, after which `busybox ash` and
+     `bash 3.2.57` skip the statement with status 0. So a trap for a signal that
+     does not surely end the script is refused in a unit with a `Wait`, a
+     `ReadInto`, or a plain `wait` or `read` (`TrapConflict`). While the shell waits
+     for a program, a capture, a pipe or a subshell, nothing is lost.
+   - A trap in a function reads its variables by their hygienic names, which are
+     there for the whole script. With the split `local` of `Bash 3.2+` functions
+     (point 1) they end with the call, and the trap can run after it:
+     that step must refuse such a trap, or keep those variables global.
+   - A status inside a trap is always written out, `|| exit "$?"` and
+     `|| return "$?"`, in the functions that a trap can call as well: a bare `exit`
+     there gives the status from before the trap in every shell, and so does a bare
+     `return` in `bash 5.2`. A library function gets the same, because its caller may
+     have it in a trap.
 
 ### 7.3 Stage 3 Verification Checklist (`CR-3`, `CR-4`, `SR-3`, `SR-9`)
 
@@ -1182,7 +1236,7 @@ Stage 3 walks the full linked & transformed AST and checks:
    `ProcSubOut`, `BashGlobMatch`, `BashRegexMatch`, `ArrayDecl`, `ArrayAppend`,
    `ArraySet`, `ReadInto` with `nulDelimited = true`), any out-of-tier hoisted
    `FnDef`, any undeclared capability, `ProtectiveOptions(pipefail = Some(true))`,
-   or repeated POSIX `RegisterTempCleanup` sites (`RepeatedPosixTempDir`)
+   or repeated POSIX `TempDir` sites (`RepeatedPosixTempDir`)
    (`PR-3`..`PR-6`). Exempts `RawSh` and `RawExpr` (`IR-3`). Also verifies zero
    combined `local` + capture assignments exist (`CR-3.7`, `FR-22`).
 8. **Cross-scope `Var` / `ArrayVar` leakage (`SR-3`):** explicitly designated as
@@ -1198,8 +1252,10 @@ Stage 3 walks the full linked & transformed AST and checks:
    (`DivisionByZero`).
 10. **Configurable audits (`CR-4`):**
     - `TempDirWithoutCleanup` (fails by default if a raw `cmd("mktemp", ...)`
-      appears without an `EXIT` trap or `RegisterTempCleanup`; suppressible via
-      `AuditRule.TempDirWithoutCleanup` in `CompileConfig`).
+      appears without a `TempDir` and without an `EXIT` trap that does something, in
+      the shell that runs it or one around it, or an `exec` with a program would
+      replace the shell before it removes a `TempDir`; suppressible via
+      `AuditRule.TempDirWithoutCleanup` in `CompileConfig.suppressedAudits`).
     - `UnusedPureVar` (checked pre-DCE; configurable error/off via
       `failOnUnusedPureVars` in `CompileConfig`). It names what DCE leaves out
       (`compiler/UnusedVars.scala`): an `Assign` whose variable nothing reads,
@@ -1216,7 +1272,7 @@ Stage 3 walks the full linked & transformed AST and checks:
     because these run in subshells and discard the assignment in the current
     shell; redirect
     `whileRead*` with `< file` or `< <(...)` instead), and rejects
-    `RegisterTempCleanup` reachable inside any subshell boundary
+    `TempDir` reachable inside any subshell boundary
     (`SubshellTempDir`, Section 7.2). A `Wait` in a `Subshell` for a `Background`
     outside of it is refused as well (`InvalidControlFlow`): only the shell that
     started a job can wait for it.
@@ -1398,13 +1454,20 @@ Key Stage 4 rendering invariants (`CR-6`):
   `# emitsh: target=<headerId> caps=<id1>,<id2>` (sorted, comma-separated, no
   spaces) when non-empty. `Library` units omit shebangs, top-level `set` flags,
   and startup guards. In Standalone (`Script`) mode, `emitCommandGuard` probes
-  only static single-literal `Pipeline.Cmd` program names
-  (`Word(List(WordPart.Lit(name)))`), excluding target shell builtins, hoisted
-  `FnDef` names, and `CallExternFn` names (dynamic `Expr[Path]` commands remain
-  unchecked at startup, recorded in `docs/refusals.md`), and
+  only program names that are written in the script, seen through `command`,
+  `builtin` and `exec`. It leaves out shell builtins and what `command -v` at the
+  start cannot judge: names with a `/`, for which the shells answer differently and
+  a `cd` changes the answer; reserved words such as `time`, which Bash finds as
+  words; and `command -p` and commands with a `PATH` of their own, which look
+  elsewhere (these and dynamic `Expr[Path]` commands remain
+  unchecked at startup, recorded in `docs/refusals.md`). A script that changes
+  `PATH` itself is refused with this option (`TargetBoundaryViolation`). And
   `emitCapabilityGuard` runs each distinct `CapEntry.startupCheck` (all of them
-  when one `id` has several), exiting `127` with a
-  stderr diagnostic on failure.
+  when one `id` has several, and those of the hoisted functions), in a subshell
+  without input and output, exiting `127` with a
+  stderr diagnostic on failure. The probes for programs stand before the functions,
+  so that `command -v` cannot find a function in place of a program, and the checks
+  after them, because a check may call one.
 
 ---
 
@@ -1423,6 +1486,13 @@ Key Stage 4 rendering invariants (`CR-6`):
     twice, and checks byte equality)
 - **`ShRunner` (`VR-3`):**
   - `runScript(script, shell, args, env, stdin, stubs): ExecResult`
+  - `runWhile(script, shell, ...)(during: Running => Unit)` runs a script and gives
+    the test a `Running` to wait for an output of the script (never for a time) and
+    to send signals: `SignalTo.Shell`, as from `kill`, or `SignalTo.Group`, as from
+    Ctrl-C. A group gets one only in the container of a pinned shell, where the
+    script has a process group of its own through `setsid`; for a shell of this
+    machine the test is refused. A signal is sent only while the number still
+    belongs to the script, and a test that fails ends its script.
   - `runFile(file, shell, cwd, args, env, stdin, stubs): ExecResult` runs a script
     file by the path its caller writes, which the script sees as `$0`.
   - `writeProgram(file, text)` writes an executable file while no process of the
@@ -1502,7 +1572,7 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
   brace expansion `{a,b}` (refused), POSIX `mktempDir` inside loops or
   multi-call `ShFn`s (refused, `PR-6`), `mktempDir` inside subshells (refused,
   `SubshellTempDir`), `readLine` inside pipelines (refused, `ReadInPipeline`),
-  `RegisterTempCleanup` and raw traps in Library Mode (refused, `CR-5`/`AR-8`),
+  `mktempDir` and raw traps in Library Mode (refused, `CR-5`/`AR-8`),
   exporting `POSIX.1-2017` function locals (refused, `HygieneCollision`), and
   unchecked static guarantees (`AR-2`/`AR-6`/`IR-2` declared stdout types,
   `unsafeInline`, `unsafeLastStatus`, `unsafeNonZero`, integer overflow, delayed evaluation of
@@ -1531,7 +1601,7 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
 | **`SR-10`, `FR-1`–`FR-16`, `FR-30`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + `parseNum` + Stage 3 (`ReadInPipeline`, `NonTerminatingFallback`, `UncheckedNumRead`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
 | **`FR-17`–`FR-22`** (Tier 1 Bash 3.2+) | `emitsh.bash32.*`, Stage 2 split-`local`, Stage 4 `Render` | `scalac` (`Builder[Bash32, Capability]`) + Stage 3 (`TargetBoundaryViolation`) + `VR-4` (`bash 3.2.57`) |
 | **`FR-23`–`FR-27`** (Tier 2 Bash 4.4+, staged v1.1) | Section 9 evolution path (`Target.Bash44` + AST enum cases) | Staged for v1.1 (`bash:4.4` CI leg) |
-| **`FR-28`–`FR-29`, `AR-8`** (`mktemp`, capabilities, traps) | `Caps.mktemp`, `CapEntry`, `RegisterTempCleanup`, Stage 2/4 | `scalac` (`Mktemp` cap) + Stage 2/3 + `VR-6` (`$TMPDIR`) |
+| **`FR-28`–`FR-29`, `AR-8`** (`mktemp`, capabilities, traps) | `Caps.mktemp`, `CapEntry`, `TempDir`, Stage 2/4 | `scalac` (`Mktemp` cap) + Stage 2/3 + `VR-6` (`$TMPDIR`) |
 | **`AR-1`–`AR-5`, `AR-7`** (Templates, `ShFn`, hoist, hygiene, `Namespace`) | `Namespace`, `ShFn`, core builtins, Stage 1 `Link`, Stage 2 `Transform` | `scalac` + Stage 1/2/3 |
 | **`CR-1`–`CR-6`** (4-stage pipeline, errors, config, deterministic render) | `emitsh.compiler.*` (`Link`, `Transform`, `Verify`, `Render`) | Unit & determinism tests (`VR-2`) |
 | **`IR-1`–`IR-4`** (Library mode, `source`, `externShFn`, `unsafeRawSh`, diff) | `Library`, `Source`/`CallExternFn`/`RawSh`, `DiffRunner` | Benchmark 5 + `VR-2`/`VR-4` |

@@ -38,6 +38,9 @@ private[emitsh] abstract class Rewrite:
     case Stmt.Shift(count)                      => Stmt.Shift(count.map(word))
     case Stmt.SetPositional(args)               => Stmt.SetPositional(args.map(item))
     case Stmt.ExecRedirects(redirects)          => Stmt.ExecRedirects(redirects.map(redirect))
+    case Stmt.TempDir(prefix, name, scope)      => named(name, scope)(Stmt.TempDir(prefix, _, _))
+    case Stmt.Trap(action, signals)             => Stmt.Trap(statements(action), signals)
+    case Stmt.ResetTrap(_)                      => stmt
     case Stmt.Break(_) | Stmt.Continue(_)       => stmt
     case Stmt.Exit(code)                        => Stmt.Exit(code.map(word))
     case Stmt.Return(code)                      => Stmt.Return(code.map(word))

@@ -25,7 +25,16 @@ final case class CompileConfig(
     deadCodeElimination: Option[Boolean] = None,
     /** Refuses a script with such a variable. */
     failOnUnusedPureVars: Boolean = false,
-)
+    /** Lets a script begin with a look for the programs that it names, and end with status 127 when one is missing. A program
+      * whose name is a path, or is known only when the script runs, is not looked for.
+      */
+    emitCommandGuard: Boolean = false,
+    /** Lets a script begin with the `startupCheck` of each capability, and end with status 127 when one fails (FR-29). */
+    emitCapabilityGuard: Boolean = false,
+    /** The audits that this script does without (CR-4). */
+    suppressedAudits: Set[AuditRule] = Set.empty,
+):
+  private[compiler] def indent: String = " " * indentWidth
 
 object CompileConfig:
   val default: CompileConfig = CompileConfig()

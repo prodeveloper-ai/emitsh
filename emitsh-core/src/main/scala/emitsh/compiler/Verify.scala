@@ -4,7 +4,7 @@ import scala.collection.mutable.ListBuffer
 import emitsh.Product
 import emitsh.ast.*
 import emitsh.macros.IdentMacro
-import emitsh.target.TargetId
+import emitsh.target.{Caps, TargetId}
 
 /** Stage 3: what Scala's types cannot refuse. It records every error and changes nothing. */
 private[compiler] object Verify:
@@ -23,10 +23,16 @@ private[compiler] object Verify:
     new Statements(None, hidesPipes, script.isLibrary, functions, errors).check(script.main)
     for fn <- functions.inOrder do
       new Statements(Some(fn), hidesPipes, script.isLibrary, functions, errors).check(fn.body)
+    for check <- script.checks do
+      new Statements(None, hidesPipes, script.isLibrary, functions, errors, s"capability:${check.capability}")
+        .check(List(statement(check)))
     recursion(functions, errors)
-    Names(hygienic, errors).check()
+    Traps(script, config, errors).check()
+    Names(hygienic, script.checks.map(statement), errors).check()
     exports(script, errors)
     if config.failOnUnusedPureVars then unusedVars(hygienic, unused, errors)
+
+  private def statement(check: StartupCheck): Stmt = Stmt.Run(check.commands)
 
   private def boundary(script: LinkedScript, config: CompileConfig, errors: ListBuffer[ScriptError]): Unit =
     if !script.isLibrary && script.targetId == TargetId.Posix2017 && config.protectiveOptions.pipefail.contains(true)
@@ -38,7 +44,29 @@ private[compiler] object Verify:
         "config:protectiveOptions",
         "Write the script for Target.Bash32, or leave ProtectiveOptions.pipefail out.",
       )
-    val unit = if script.isLibrary then "library" else "script"
+    if !script.isLibrary && config.emitCommandGuard &&
+      (script.main :: script.functions.inOrder.map(_.body)).exists(Startup.changesPath)
+    then
+      errors += ScriptError(
+        ErrorCode.TargetBoundaryViolation,
+        "the option emitCommandGuard is on, and the script changes PATH. The guard looks for the programs before that, so it could miss " +
+          "one that the script finds later, or find another one",
+        "config:emitCommandGuard",
+        "Leave the option out, and ask with commandCheck after the change. Or start the script with the right PATH. For one command, " +
+          "write withEnv(\"PATH\", ...).",
+      )
+    val unit   = if script.isLibrary then "library" else "script"
+    val needed = Caps.mktemp.ids.head
+    for (context, body, has) <- ("script:main", script.main, script.caps.ids) ::
+        script.functions.inOrder.map(fn => (s"fn:${fn.name}", fn.body, fn.capIds))
+    do
+      if !has.contains(needed) && Tree.all(body).exists { case Stmt.TempDir(_, _, _) => true; case _ => false } then
+        errors += ScriptError(
+          ErrorCode.TargetBoundaryViolation,
+          s"mktempDir needs $needed on the host, which POSIX does not promise, and the target does not declare it",
+          context,
+          "Declare it with withCaps(Caps.mktemp) on the target.",
+        )
     for fn <- script.functions.inOrder do
       if fn.targetId.ordinal > script.targetId.ordinal then
         errors += ScriptError(
@@ -103,7 +131,7 @@ private[compiler] object Verify:
         )
 
 /** Names that mean one thing in one part of a unit and another in the next, although the shell knows only the name. */
-private final class Names(script: Hygienic, errors: ListBuffer[ScriptError]):
+private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuffer[ScriptError]):
   /** A variable: its name in the shell, the function that it belongs to, and its name there. */
   private final case class Defined(name: String, fn: Option[FnDef], own: String):
     def shown: String = fn.fold(s"the variable \"$own\" of the script")(f =>
@@ -136,7 +164,7 @@ private final class Names(script: Hygienic, errors: ListBuffer[ScriptError]):
         s"\"$name\" is a name that ${Product.name} keeps for code that it generates",
         "Choose another name."
       )
-    for (fn, body) <- (None, script.main) :: script.functions.map(f => (Some(f.fn), f.body)) do
+    for (fn, body) <- (None, script.main ::: checks) :: script.functions.map(f => (Some(f.fn), f.body)) do
       exported(fn)
       environment(fn, body)
       programs(fn, body)
@@ -177,7 +205,13 @@ private final class Names(script: Hygienic, errors: ListBuffer[ScriptError]):
       val hint =
         s"$advice $command a name that no variable of the script or a function has, and take the value from there: " +
           "envVar[Str](\"answer\"), and parseNum makes it a number."
-      if own(name) then
+      if name.startsWith(Product.reservedPrefix) then
+        collision(
+          user,
+          s"$command would change \"$name\", a name that ${Product.name} keeps for code that it generates",
+          hint
+        )
+      else if own(name) then
         for fn <- user do
           collision(
             user,
