@@ -1,59 +1,71 @@
 name: ci
-# It has not proved itself on GitHub yet, so it starts by hand only. Later: pull requests and pushes to main.
+# Actions are pinned by commit, because a tag can be moved to other code. The comment beside it names the version.
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
+# A new push to a pull request ends the run of the one before. Every commit on main is tested to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 jobs:
   format:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }  # the version comes from the tags
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }  # the version comes from the tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: '21' }
-      - uses: sbt/setup-sbt@v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: sbt --server scalafmtCheckAll scalafmtSbtCheck
   pinned-shells:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }  # the version comes from the tags
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }  # the version comes from the tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: '21' }
-      - uses: sbt/setup-sbt@v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: ci/run-matrix.sh
         env: { EMITSH_ENGINE: docker }
   # A script in a single file, against the library as it is published.
   scala-cli:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }  # the version comes from the tags
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }  # the version comes from the tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: '21' }
-      - uses: sbt/setup-sbt@v1
-      - uses: VirtusLab/scala-cli-setup@v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
+      - uses: VirtusLab/scala-cli-setup@0b57d2d7e6e84c3210bdd617e0b4267a67b6c8a5  # v1.20.0
         with: { scala-cli-version: 1.18.0, jvm: '' }
       - run: ci/smoke-scala-cli.sh
   # Prints the times for a person to look at, and refuses none.
   compile-times:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }  # the version comes from the tags
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }  # the version comes from the tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: '21' }
-      - uses: sbt/setup-sbt@v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: ci/compile-times.sh
   # The stock Bash 3.2.57 of macOS, which no container has.
   macos-bash:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }  # the version comes from the tags
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }  # the version comes from the tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with: { distribution: temurin, java-version: '21' }
-      - uses: sbt/setup-sbt@v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: test "$(/bin/bash -c 'echo $BASH_VERSION')" = '3.2.57(1)-release'
       - run: PATH="/bin:$PATH" sbt --server testFull

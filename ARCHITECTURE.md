@@ -1708,9 +1708,9 @@ reason each negative snippet asserts a diagnostic substring.
 ### 8.3 Pinned Multi-Shell CI Matrix & `ShellCheck` (`VR-4`, `VR-5`)
 
 `ci/run-matrix.sh` runs the suites in the pinned containers of `ci/shells.tsv`, with
-supplementary `shellcheck`. The GitHub workflow runs the same script, and has a job for
-the Bash of macOS; it starts by hand only, and until it has run there the macOS legs
-below are open:
+supplementary `shellcheck`. The GitHub workflow runs the same script for every pull
+request and every push to `main`, and has a job for the Bash of macOS; until that job
+has passed, the macOS legs below are open:
 
 | Target Tier | Pinned CI Shells (Primary Oracle) | Secondary Hygiene |
 | :--- | :--- | :--- |

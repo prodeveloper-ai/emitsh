@@ -11,7 +11,7 @@ The generated script needs no Scala, no JVM and no emitsh where it runs.
 > - There is no release, and nothing is on Maven Central. You build emitsh from this repository.
 > - The API changes without notice. Do not build on it yet.
 > - Scripts for POSIX `sh`, and for Bash 3.2 and newer, can be written and tested today. Existing shell scripts can be called from emitsh, and compared with what replaces them. The documentation is still being built.
-> - There is no automatic CI on GitHub yet. The tests run on the maintainer's machine, in containers with dash, BusyBox and Bash 3.2 and 5.2. macOS is not tested yet.
+> - Every change is tested in containers with dash, BusyBox and Bash 3.2 and 5.2. The tests on macOS are set up, and have not passed there yet.
 > - emitsh refuses many mistakes, and not all of them. [docs/refusals.md](docs/refusals.md) lists the known limits.
 
 ## An example
@@ -73,7 +73,7 @@ scala-cli run examples/single-file/Greet.scala
 Please open an [issue](https://github.com/prodeveloper-ai/emitsh/issues) with the Scala code, the generated script, and the shell that ran it.
 A script that does something else than its Scala code says is the most valuable report.
 
-If you find a way to make a generated script run text from outside as a command, do not write the details into the issue: say only that you have found something, and we will find a private way to talk.
+If you find a way to make a generated script run text from outside as a command, please [report it privately](https://github.com/prodeveloper-ai/emitsh/security/advisories/new) instead, as [SECURITY.md](SECURITY.md) says.
 
 ## Licence
 
