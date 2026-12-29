@@ -28,6 +28,7 @@ lazy val emitshCoreTests = (project in file("emitsh-core-tests"))
   .settings(
     name           := "emitsh-core-tests",
     publish / skip := true,
+    Test / scalacOptions += "-Werror",
     libraryDependencies ++= Seq(
       "org.scalatest" %% "scalatest" % "3.2.20" % Test,
       // The real compiler, for errors that only its later phases report (VR-1).

@@ -75,7 +75,7 @@ emitsh/
   are public with `private[emitsh]` constructors. Because Scala 3.3 LTS lacks
   `@publicInBinary` (`NFR-1`) and forbids calling `private[emitsh]`
   constructors directly from `inline` methods, validator macros return `opaque`
-  validated tokens passed to public DSL methods. External consumers and
+  validated tokens (`Checked[Rule, V]`, Section 6) passed to public DSL methods. External consumers and
   external negative compile tests (`VR-1`) live outside package `emitsh`.
 - **Single-file `scala-cli` ergonomics (`NFR-3`):** Explicit named top-level
   `export` clauses in `package emitsh` (not wildcard package exports, which
@@ -125,15 +125,15 @@ final case class CapEntry private[emitsh] (
 )
 
 final class CapSpec[C <: Capability] private[emitsh] (
-    private[emitsh] val entries: Vector[CapEntry]
+    private[emitsh] val entries: Set[CapEntry] // Union keeps every startupCheck, in any order of `&`
 ):
-  def ids: Vector[String] = entries.map(_.id)
+  def ids: Vector[String] = entries.map(_.id).toVector.sorted // Each id once
   def &[C2 <: Capability](other: CapSpec[C2]): CapSpec[C & C2] =
-    new CapSpec[C & C2]((entries ++ other.entries).distinctBy(_.id).sortBy(_.id))
+    new CapSpec[C & C2](entries ++ other.entries)
 
 object Caps:
-  val none: CapSpec[Capability] = new CapSpec(Vector.empty)
-  val mktemp: CapSpec[Mktemp]   = new CapSpec(Vector(CapEntry("mktemp")))
+  val none: CapSpec[Capability] = new CapSpec(Set.empty)
+  val mktemp: CapSpec[Mktemp]   = new CapSpec(Set(CapEntry("mktemp")))
 
 final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
     val targetId: TargetId,
@@ -141,13 +141,21 @@ final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
 ):
   def withCaps[C2 <: Capability](extra: CapSpec[C2]): Target[T, C & C2] =
     new Target[T, C & C2](targetId, caps & extra)
-  def script(body: Builder[T, C] ?=> Unit): Script[T, C] = ...
+  def script(using Outermost)(body: Builder[T, C] ?=> Unit): Script[T, C] = ...
   def library(exports: ShFn[T, C, ?, ?]*): Library[T, C] = ...
+
+// @implicitNotFound tells the author to define the script outside the enclosing one
+type Outermost = NotGiven[Builder[ShellTarget, Capability]]
 
 object Target:
   val Posix2017: Target[Posix2017, Capability] = new Target(TargetId.Posix2017, Caps.none)
   val Bash32:    Target[Bash32, Capability]    = new Target(TargetId.Bash32, Caps.none)
 ```
+
+`CapSpec` entries form a set, so `&` is commutative and loses nothing: when two
+libraries declare one `id` with different `startupCheck`s, both checks stay and
+both must pass, while the header lists the `id` once. Because a set has no
+order, Stage 4 emits the checks sorted by `id` and rendered text (`CR-6`).
 
 ### 3.2 Covariant `Builder[+T, +C]` & Parameter-List Inference Rule
 
@@ -203,6 +211,17 @@ Because `Builder[+T, +C]` is covariant:
 > preserves covariant `Builder[+T, +C]` inference, capability intersections,
 > nested block combinators, and `@implicitNotFound` refusal diagnostics on
 > Scala 3.3 LTS and newer.
+
+> **Units Never Nest:** Every method that opens a unit or a function body
+> (`script`, and `shFn*` likewise) requires `Outermost` evidence that no
+> `Builder` is in scope. Inside another block, contextual lookup would fall back
+> to the outer `Builder` for any operation the inner target refuses, and emit it
+> into the outer unit silently.
+>
+> **Null Builders:** Scala lets a caller pass `null` as a `Builder`, which no type
+> can refuse. Statement operations fail on it when they emit; gated operations
+> that only return a value (Section 5.2, `emitsh.bash32.*`) must dereference
+> their `Builder` so they fail as well.
 
 ### 3.3 Open Phantom Type Hierarchy (`SR-1`, `SR-2`, `SR-11`)
 
@@ -289,6 +308,9 @@ type NumArg  = Expr[Num] | Int
 ```scala
 sealed trait AndOr[+A <: Str]:
   private[emitsh] def ast: Ast.AndOr
+  // Never applicable: @implicitNotFound on PipeOfLists says to write `(ls | grep) && pwd`,
+  // because Scala binds && tighter than | and reads `ls | grep && pwd` as `ls | (grep && pwd)`
+  def |(next: AndOr[?])(using PipeOfLists): Nothing
 
 sealed trait Pipeline[+A <: Str] extends AndOr[A]:
   def |[B <: Str](next: Pipeline[B]): Pipeline[B]
@@ -297,7 +319,9 @@ sealed trait Pipeline[+A <: Str] extends AndOr[A]:
 final class RedirectSpec private[emitsh] (private[emitsh] val node: Ast.Redirect)
 
 // Single simple command (Command, FnCall, ExternFnCall, ReadCmd); whole pipes redirect via group.
+// `node` is any AST command that carries its own redirects (Ast.Redirectable, Section 4).
 sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
+  private[emitsh] def node: Ast.Pipeline & Ast.Redirectable
   def redirectStdout(path: Expr[Path]): SilencedCmd         // >  narrows to Silent (FR-8)
   def appendStdout(path: Expr[Path]): SilencedCmd           // >> narrows to Silent (FR-8)
   def redirectAllTo(path: Expr[Path], append: Boolean = false): SilencedCmd // >"$p" 2>&1
@@ -314,7 +338,9 @@ sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
   def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd // > >(p)
 
 // FD 1 already redirected away from caller stdout: trailing 2>&1 (>file 2>&1) stays Silent.
-final class SilencedCmd private[emitsh] (private[emitsh] val ast: Ast.AndOr) extends Pipeline[Silent]:
+final class SilencedCmd private[emitsh] (
+    private[emitsh] val node: Ast.Pipeline & Ast.Redirectable
+) extends Pipeline[Silent]:
   def redirectStdout(path: Expr[Path]): SilencedCmd
   def appendStdout(path: Expr[Path]): SilencedCmd
   def stdoutToStderr: SilencedCmd
@@ -329,7 +355,9 @@ final class SilencedCmd private[emitsh] (private[emitsh] val ast: Ast.AndOr) ext
   def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd
 
 // FD 2 or a custom FD may alias caller stdout (2>&1): later >file stays Str, never Silent.
-final class MergedCmd private[emitsh] (private[emitsh] val ast: Ast.AndOr) extends Pipeline[Str]:
+final class MergedCmd private[emitsh] (
+    private[emitsh] val node: Ast.Pipeline & Ast.Redirectable
+) extends Pipeline[Str]:
   def redirectStdout(path: Expr[Path]): MergedCmd
   def appendStdout(path: Expr[Path]): MergedCmd
   def stdoutToStderr: MergedCmd
@@ -424,6 +452,13 @@ enum Redirect:
   case HereString(word: Word)                                 // Bash 3.2+ <<<
   case ProcSubIn(fd: Fd, andOr: AndOr)                        // Bash 3.2+ < <(...)
   case ProcSubOut(fd: Fd, andOr: AndOr)                       // Bash 3.2+ > >(...)
+
+// Shared by Cmd, ReadInto, CallFn and CallExternFn. `redirected` appends, because the shell applies
+// redirects left to right (FR-8).
+sealed trait Redirectable:
+  this: Pipeline =>
+  def redirects: List[Redirect]
+  def redirected(next: Redirect): Pipeline & Redirectable
 
 enum Pipeline:
   case Cmd(env: List[(String, Word)], program: Word, args: List[ArgItem], redirects: List[Redirect])
@@ -572,6 +607,8 @@ val myLib: Library[Posix2017, Capability] =
   all target and capability requirements via covariance so well-typed bodies
   report only `PR-1`, while type errors or unknown names in the body fail
   typechecking before `scala.compiletime.error` fires.
+- A script is defined outside any other unit (`Outermost`, Section 3.1), so an
+  operation can never reach the `Builder` of an enclosing script.
 - `Target[T, C].library(exports: ShFn[T, C, ?, ?]*)` accepts only functions
   whose target and capability requirements are satisfied by `T` and `C` via
   contravariance (`PR-4`, `PR-5`), so exporting a `Bash32` function from a
@@ -636,8 +673,11 @@ their own repositories and use `emitsh.ext.*`:
 ```scala
 package emitsh.ext
 
-def typedCmd[A <: Str](program: String, args: WordArg*): Command[A]
-def typedCmd[A <: Str](program: Expr[Path], args: WordArg*): Command[A]
+// An omitted A would be inferred as Nothing, which is also <: Silent and would break SR-6
+type Stated[A <: Str] = NotGiven[A =:= Nothing]
+
+def typedCmd[A <: Str](program: String, args: WordArg*)(using Stated[A]): Command[A]
+def typedCmd[A <: Str](program: Expr[Path], args: WordArg*)(using Stated[A]): Command[A]
 def silentCmd(program: String, args: WordArg*): Command[Silent]
 def silentCmd(program: Expr[Path], args: WordArg*): Command[Silent]
 
@@ -653,6 +693,9 @@ inline def declareCapability[C <: Capability](
 
 Direct `cmd(...)` calls remain an untyped escape hatch and do not enforce
 capability declarations; capability gating applies to typed wrappers (`NFR-5`).
+The stdout type of `typedCmd` is the author's unverified claim. A generic helper
+that forwards its own type parameter (`def tool[A <: Str](arg: String) =
+typedCmd[A]("tool", arg)`) also gives up the `Stated` check at its call sites.
 
 ### 5.4 Explicit Opt-Outs (`IR-3`, `FR-30`)
 
@@ -711,19 +754,34 @@ capability declarations; capability gating applies to typed wrappers (`NFR-5`).
 Every macro in `emitsh-core` lives in `emitsh.macros`, inspects only literal
 arguments or a single type argument, and either aborts compilation with an
 actionable remediation hint or returns an `opaque` validated token (avoiding
-`@publicInBinary`, which Scala 3.3 LTS lacks) or the validated
-expression unchanged.
+`@publicInBinary`, which Scala 3.3 LTS lacks) that carries the validated
+expression:
+
+```scala
+opaque type Checked[Rule, V] = V // e.g. Checked[IdentMacro.VarName, String]; invariant in Rule
+
+object Checked:
+  private[macros] def certify[Rule, V](value: Expr[V]): Expr[Checked[Rule, V]]
+  extension [Rule, V](checked: Checked[Rule, V])
+    private[emitsh] def proven: V // Throws on null
+```
+
+`proven` is the only way from a token to its value, and it refuses `null`,
+because a self-referential `val t: Checked[...] = t` typechecks without any
+macro having run. No consumer can therefore use a value and forget the check.
+`Rule` names the type a proof is about where there is one (`CapId[C]`,
+`CustomStr[A]`), so a token for one type cannot serve another.
 
 | Macro | Call Sites | Compile-Time Rule Enforced | Req ID |
 | :--- | :--- | :--- | :--- |
-| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `withEnv`, `defineRead*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`OPTIND`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). `envVar` checks only syntax so read-only shell vars remain readable, and `withEnv("IFS", ...)` stays legal. | `SR-5` |
-| `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), and Bash declaration builtins (`local`, `declare`, `typeset`). | `SR-5` |
-| `IdentMacro.checkNamespace` | `Namespace(prefix)` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`. | `SR-5`, `AR-5` |
-| `IdentMacro.checkCapId` | `declareCapability[C]` | Literal `id` matching `[a-z0-9][a-z0-9._-]*` (clean, greppable header token); rejects `C =:= Capability` or `C <:< Mktemp` so external libraries cannot forge core capability types. | `PR-2`, `FR-29` |
+| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `withEnv`, `defineRead*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). `envVar` checks only syntax so read-only shell vars remain readable, and `withEnv("IFS", ...)` stays legal. Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
+| `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`, and `coproc`, reserved since Bash 4.0), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), Bash declaration builtins (`local`, `declare`, `typeset`), and `source`, which `bash --posix` runs instead of a function. Rejects `emitsh` and `emitsh_*`, whose hygienic locals (`_${fnName}_${varName}`) would start with `_emitsh_`. | `SR-5` |
+| `IdentMacro.checkNamespace` | `Namespace(prefix)` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`, and rejects `_emitsh`, `emitsh`, and `emitsh_*`, which would put a function or its hygienic locals under `_emitsh_*`. | `SR-5`, `AR-5` |
+| `IdentMacro.checkCapId` | `declareCapability[C]` | Literal `id` matching `[a-z0-9][a-z0-9._-]*` (clean, greppable header token); rejects the ids of core capabilities (`mktemp`), pointing to `Caps`; rejects `C =:= Capability`, `C <:< Mktemp`, and any `C` that is not one concrete type (same rule as `checkCustomStr`), so external libraries cannot forge core capability types, directly or through a generic helper. | `PR-2`, `FR-29` |
 | `LiteralMacro.checkExitCode` | `exit(code: Int)`, `returnCode(code: Int)` | When `code` is a compile-time literal, enforces `0 <= code <= 255`. (Non-literal runtime `Int` values are stored in `Left(code)` and validated in Stage 3.) | `SR-9` |
-| `LiteralMacro.checkHereDoc` | `hereDocLiteral(delim, body)`, `hereDocExpanded(delim, expr)` | Validates `delim` matches `[A-Za-z_][A-Za-z0-9_]*`, and for literal bodies scans `body.linesIterator` to reject standalone `delim` lines. | `SR-9`, `FR-9` |
-| `LiteralMacro.checkAnsiC` | `ansiC(escaped)` | Validates literal `$'...'` escape sequences and rejects NUL escapes (`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`) that shell words cannot hold. | `FR-20` |
-| `TypeMacro.checkCustomStr[A]` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, `Nothing`, and `Any`. | `SR-1`, `AR-6` |
+| `LiteralMacro.checkHereDoc` | `hereDocLiteral(delim, body)`, `hereDocExpanded(delim, expr)` | Requires a literal `delim` matching `[A-Za-z_][A-Za-z0-9_]*`, and for literal bodies rejects standalone `delim` lines (split at newlines only, as the shell does). Non-literal bodies are checked in Stage 3. | `SR-9`, `FR-9` |
+| `LiteralMacro.checkAnsiC` | `ansiC(escaped)` | Validates literal `$'...'` escape sequences and rejects NUL escapes (`\0`, `\400`, `\x00`, `\c@`) that shell words cannot hold. Accepts only escapes that `bash 3.2.57` and `bash 5.2` read alike: rejects every `\u` and `\U` (Bash 4.2+, left as literal text by `bash 3.2.57`), `\c?`, `\c\`, and unknown escapes. | `FR-20` |
+| `TypeMacro.checkCustomStr[A](value)` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, singleton types (`x.type`, `this.type`, whose value may have further types), `Nothing`, and `Any`. Opaque types are judged by their definition, because their defining scope can convert between the two (`opaque type Fake <: Str = Num`); inside that scope an `opaque type Tag <: Str = Str` is `Str` and is rejected. | `SR-1`, `AR-6` |
 
 ---
 
@@ -1030,7 +1088,8 @@ Key Stage 4 rendering invariants (`CR-6`):
   (`Word(List(WordPart.Lit(name)))`), excluding target shell builtins, hoisted
   `FnDef` names, and `CallExternFn` names (dynamic `Expr[Path]` commands remain
   unchecked at startup, recorded in `docs/refusals.md`), and
-  `emitCapabilityGuard` runs each `CapEntry.startupCheck`, exiting `127` with a
+  `emitCapabilityGuard` runs each distinct `CapEntry.startupCheck` (all of them
+  when one `id` has several), exiting `127` with a
   stderr diagnostic on failure.
 
 ---
@@ -1084,6 +1143,11 @@ Two complementary test suites verify every `SR-*` and `PR-*` rule:
    (`SR-3` constructor
    hiding, AST encapsulation, `AR-6` factory boundaries, Scala 3.3 `opaque`
    token enforcement) cannot be bypassed from outside `emitsh`.
+
+Helpers that wrap `typeCheckErrors` are `transparent inline`: expanded after the
+typer, a snippet gets no contextual `Builder`, so every script body would be
+refused and negative tests would pass without testing anything. For the same
+reason each negative snippet asserts a diagnostic substring.
 
 ### 8.3 Pinned Multi-Shell CI Matrix & `ShellCheck` (`VR-4`, `VR-5`)
 
