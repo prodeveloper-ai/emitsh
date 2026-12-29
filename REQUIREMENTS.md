@@ -15,11 +15,11 @@ aligned with `VISION.md`. Requirement IDs (`PR-*`, `SR-*`, `FR-*`, `AR-*`,
 `emitsh` defines a strict, one-way target lattice. **There is no silent
 default target**; every script and library declares its target explicitly.
 
-| Tier | Target ID | Shebang (Standalone) | Portability Promise | Typical Role |
-| :--- | :--- | :--- | :--- | :--- |
-| **Tier 0** | `POSIX.1-2017` | `#!/bin/sh` | Strict POSIX.1-2017 `/bin/sh` (`dash`, BusyBox `ash`, BSD `sh`, macOS `sh`, `bash --posix`). | Shared libraries, CLI wrappers, Alpine/BusyBox containers, universal bootstrappers. |
-| **Tier 1** | `Bash 3.2+` | `#!/usr/bin/env bash` | GNU Bash 3.2.57 and newer (mainstream Linux servers, stock macOS, GHA Linux/macOS/Git-Bash runners, glibc containers). Excludes Alpine/BusyBox and stock BSDs. | Pragmatic standalone automation scripts needing `pipefail`, arrays, `[[ ]]`, `<<<`, `<(...)`, and NUL-safe `read`. |
-| **Tier 2** | `Bash 4.4+` | `#!/usr/bin/env bash` | GNU Bash 4.4 and newer (RHEL 8+, Debian 12+, Ubuntu 22.04+, AL2023, Git Bash). Excludes stock macOS, Alpine/BusyBox, and stock BSDs. | Modern Linux automation needing associative arrays (`declare -A`), `mapfile -d ''`, `local -`, namerefs, and `globstar`. |
+| Tier | Target ID | Header Token | Shebang (Standalone) | Portability Promise | Typical Role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Tier 0** | `POSIX.1-2017` | `posix-2017` | `#!/bin/sh` | Strict POSIX.1-2017 `/bin/sh` (`dash`, BusyBox `ash`, BSD `sh`, macOS `sh`, `bash --posix`). | Shared libraries, CLI wrappers, Alpine/BusyBox containers, universal bootstrappers. |
+| **Tier 1** | `Bash 3.2+` | `bash-3.2+` | `#!/usr/bin/env bash` | GNU Bash 3.2.57 and newer (mainstream Linux servers, stock macOS, GHA Linux/macOS/Git-Bash runners, glibc containers). Excludes Alpine/BusyBox and stock BSDs. | Pragmatic standalone automation scripts needing `pipefail`, arrays, `[[ ]]`, `<<<`, `<(...)`, and NUL-safe `read`. |
+| **Tier 2** | `Bash 4.4+` | `bash-4.4+` | `#!/usr/bin/env bash` | GNU Bash 4.4 and newer (RHEL 8+, Debian 12+, Ubuntu 22.04+, AL2023, Git Bash). Excludes stock macOS, Alpine/BusyBox, and stock BSDs. | Modern Linux automation needing associative arrays (`declare -A`), `mapfile -d ''`, `local -`, namerefs, and `globstar`. |
 
 Capability-gated utilities (`mktemp`, `timeout`, `realpath -E`, GNU flags) are
 not a sequential shell tier. They form an orthogonal capability layer combined
@@ -68,7 +68,7 @@ instead of assuming them.
 | ID | Requirement | Acceptance Criteria |
 | :--- | :--- | :--- |
 | **PR-1** | **No Silent Default Target** | Every script and library unit must declare its target (`POSIX.1-2017`, `Bash 3.2+`, `Bash 4.4+`, etc.) explicitly at the authoring boundary. Omitting a target is a compile-time error - never silently defaulted. |
-| **PR-2** | **Plainly Stated Portability Contract** | Every emitted standalone script and sourceable library states its exact target ID and opted-in utility capabilities in a lightweight, greppable header comment by default (configurable off in `CompileConfig`), alongside the target shebang on standalone scripts. A target's portability promise never widens silently. |
+| **PR-2** | **Plainly Stated Portability Contract** | Every emitted standalone script and sourceable library states its exact target header token (from Section 1.1: `posix-2017`, `bash-3.2+`, `bash-4.4+`) and opted-in utility capabilities in a lightweight, greppable header comment by default (configurable off in `CompileConfig`), alongside the target shebang on standalone scripts. A target's portability promise never widens silently. |
 | **PR-3** | **Compile-Time Target Boundary Enforcement** | Constructs belonging to a richer target fail at compile time when used inside a stricter target: e.g., `pipefail`, `local`, arrays, `[[ ]]`, `$'...'`, `read -d`, `<<<`, `<(...)`, and non-`POSIX.1-2017` `[ ... ]` operators (`\<`, `\>`, `-ot`, `-nt`, `-ef`) fail to compile in `POSIX.1-2017`; `declare -A`, `mapfile`/`readarray`, `${v,,}`/`${v^^}`, `globstar`, `declare -n`, and `local -` fail to compile in `Bash 3.2+`. |
 | **PR-4** | **Strict One-Way Library Composability** | A library targeting a stricter tier composes cleanly into any script whose target includes it (`POSIX.1-2017` $\rightarrow$ `Bash 3.2+` $\rightarrow$ `Bash 4.4+`). Importing or calling a richer-target or incompatible-target library fails at compile time, and importing a library never widens a script's shell target or declared utility capabilities. |
 | **PR-5** | **Explicit Capability Gating for Non-Uniform Utilities** | External utilities whose availability, flags, or exit codes diverge across platforms (e.g., `timeout` absent on macOS and exiting `143` on BusyBox vs. `124` on GNU; `realpath -E` missing on pre-9.8 coreutils/BSD; GNU-specific flags; non-POSIX `mktemp`) are never silently assumed by Tier 0/1/2 targets. Using a capability-gated helper or library without declaring that capability on the unit fails at compile time. |
@@ -85,7 +85,7 @@ All requirements below **must fail before execution - at host compile time
 | :--- | :--- | :--- |
 | **SR-1** | **Extensible Phantom Type Hierarchy** | Core defines an **open** root string type (`Str`) with built-in subtypes `Num <: Str`, `Path <: Str`, and `Silent <: Str`. External libraries can define domain subtypes (e.g., `GitSha <: Str`, `NetIface <: Str`) without modifying core. |
 | **SR-2** | **Sound Expression & Variable Variance** | Read-only expressions are covariant (`Expr[+A]`), allowing `Path`/`Num` wherever `Str` is accepted. Mutable variable handles (`Var[A]`) are **invariant** in `A` while remaining readable as `Expr[A]`, preventing unsafe upcast-and-overwrite bugs. |
-| **SR-3** | **No Uninitialized Local Variables** | Local variables cannot be constructed outside a script/function body without initialization. Defining a local binds its handle and emits initialization together; reassignment requires an existing handle of matching type `A`. |
+| **SR-3** | **No Uninitialized Local Variables** | Local variables cannot be constructed outside a script/function body without initialization. Defining a local binds its handle and emits initialization together; reassignment requires an existing handle of matching type `A`. Constructor access and forward references fail at host compile time (`scalac`); cross-script and cross-function `Var`/`ArrayVar` handle leakage is explicitly designated as a Stage 3 static verification pass check. |
 | **SR-4** | **Explicit External Environment Reads** | Reading an external environment variable requires an explicit typed declaration (`envVar[A]("HOME")`), making external runtime inputs visible and auditable. |
 | **SR-5** | **Compile-Time Identifier & Reserved-Word Validation** | Variable, shell-function, and `Namespace` names must be compile-time string literals matching `[A-Za-z_][A-Za-z0-9_]*`. Variable names reject read-only shell variables of the declared target (e.g., `PPID`, `UID`, `EUID`, `BASH_VERSINFO` on Bash), and shell-function names reject target reserved words and POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`). |
 | **SR-6** | **Type-Preserving `Silent` Chaining** | Chaining `AndOr[Silent] && AndOr[B]` preserves stdout type `AndOr[B]`. Chaining a non-`Silent` left operand with `&&` or `||` widens stdout type to `AndOr[Str]`. |
@@ -112,8 +112,10 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   `Expr[Num]`), safe access to last background PID (`$!` modeled explicitly
   for the unset/no-job case or returned by background launch in `FR-14`), and
   word-preserving multi-word forwarding of all positional arguments (`SR-11`),
-  rendered `set -u`-safely (e.g., `${1+"$@"}`) so zero-argument forwarding
-  succeeds on `bash 3.2.57`.
+  rendered `set -u`-safely (e.g., `${1+"$@"}`) as a defensive POSIX idiom so
+  zero-argument forwarding succeeds across legacy `/bin/sh` implementations and
+  `bash 3.2.57` (unlike `FR-18` empty arrays, bare `"$@"` already succeeds under
+  `set -u` on GNU `bash 3.2.57`).
 - **FR-3 (POSIX Arithmetic):** Integer arithmetic (`+`, `-`, `*`, `/`, `%`)
   over `Expr[Num]` rendered inside `$((...))` with grouping preserving host
   precedence.
@@ -130,10 +132,13 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   `{ ...; }` grouping whenever logical grouping differs from POSIX
   left-to-right equal precedence of `&&` and `||`.
 - **FR-8 (Redirections & File Descriptors):** Attach `>`, `>>`, `<`, `2>&1`,
-  `>&-`, and custom numeric FDs (`0..9`) to commands, subshells, groups, and
-  compound statements, plus `exec` FD redirections. Redirecting stdout away
-  (`>`, `>>`, `1>&2`, `1>&-`) narrows stdout type to `Silent`, while merging
-  stderr into stdout (`2>&1`) widens stdout type to `Str`.
+  `>&-`, and custom numeric FDs (`0..9`) to simple commands, subshells, groups
+  (including redirected pipelines), and compound statements, plus `exec` FD
+  redirections. Stdout typing follows POSIX left-to-right FD order: redirecting
+  stdout away (`>`, `>>`, `1>&2`, `1>&-`) narrows stdout type to `Silent` only
+  while stderr or a custom FD has not been merged into caller stdout; merging
+  stderr (`2>&1`) or redirecting custom FDs widens stdout type to `Str`, except
+  `2>&1` after stdout is already redirected away stays `Silent`.
 - **FR-9 (Heredocs):** Distinct literal (`<<'EOF'`, zero expansion) and
   expanded (`<<EOF`, safe `$var` expansion with escaped literal `$`, `` ` ``,
   `\`) heredocs. Heredoc bodies and closing delimiters always start at
@@ -156,9 +161,11 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   (`EXIT`, `INT`, `TERM`, `HUP`, `QUIT`) with properly quoted trap bodies, plus
   trap reset (`trap - SIGNAL`).
 - **FR-16 (Process & Environment Control):** `exit`, `return`, split-assignment
-  `export` (never `export x=$(cmd)`), and `unset` restricted to external
-  environment declarations (`SR-4`) so initialized local `Var[A]` handles
-  cannot become unbound in scope (`SR-3`).
+  `export` (never `export x=$(cmd)`) on external environment declarations (`SR-4`)
+  and script-level `Var[A]` handles (excluding prefixed `POSIX.1-2017` function
+  locals per `AR-4`; use per-command env prefixes for command-scoped overrides),
+  and `unset` restricted to external environment declarations (`SR-4`) so
+  initialized local `Var[A]` handles cannot become unbound in scope (`SR-3`).
 
 - **FR-30 (POSIX `read`):** Typed `read` into a `Var[Str]` (or binding a new
   `Var[Str]`), emitting `IFS= read -r var` by default to prevent backslash
@@ -237,8 +244,10 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
   `NFR-5`). Calling a `ShFn` produces a `Pipeline[Out]` usable in `run`, `|`,
   `&&`, and `capture`, subject to one-way target compatibility (`PR-4`).
 - **AR-3 (Automatic Transitive Hoisting & Ordering):** Emission roots are
-  `main` in Standalone Mode and the unit's explicitly designated exported
-  `ShFn`s in Sourceable Library Mode (`CR-5`). Referenced `ShFn` definitions
+  `main` in Standalone Mode (plus any `ShFn`s explicitly attached to the
+  `Script` when dead-code elimination is disabled per `CR-5`) and the unit's
+  explicitly designated exported `ShFn`s in Sourceable Library Mode (`CR-5`).
+  Referenced `ShFn` definitions
   are discovered transitively from those roots, deduplicated, and emitted in
   deterministic topological order (helpers before callers, with deterministic
   ordering for cycles).
@@ -323,8 +332,10 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
     protective defaults (`set -eu` for `POSIX.1-2017`; `set -euo pipefail` for
     `Bash 3.2+` / `Bash 4.4+`), with explicit config controls allowing authors
     to adjust or disable individual protective options. Dead-code elimination
-    of unused `ShFn`s and side-effect-free variables defaults to **ON**
-    (configurable OFF; never removes side-effecting captures).
+    of unused side-effect-free variables and `ShFn`s explicitly attached to the
+    `Script` defaults to **ON** (configurable OFF; unreferenced host-language
+    `ShFn` values not attached to the `Script` are not discovered, and
+    side-effecting captures are never removed).
   - **Sourceable Library Mode:** Omits shebang and top-level `set` mutations
     (never alters or depends on caller shell options such as `set -e`,
     `set -u`, or `pipefail`), emits all `AR-3` exported `ShFn`s and their
@@ -405,7 +416,7 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
   - **`POSIX.1-2017` matrix:** `dash 0.5.12-6` (Ubuntu 24.04 LTS; primary
     oracle catching illegal `pipefail`), `dash 0.5.12-12` (Debian 13 / Ubuntu
     26.04 LTS; catches `$'...'` and `read -d`), and `busybox 1.37 ash`
-    (Alpine; catches missing Bash and BusyBox divergences). `bash 3.2.57
+    (Alpine 3.24; catches missing Bash and BusyBox divergences). `bash 3.2.57
     --posix` runs as a stock-macOS compatibility check rather than a
     bashism-rejection oracle; `BSD sh` stays outside automated CI verification
     until added to this matrix.
@@ -418,9 +429,10 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
   `shellcheck` against rendered scripts in tests as a secondary hygiene check
   (catching quoting, SC2155 split-`local`, and general lint defects). Because
   `shellcheck -s sh` (v0.12.0+) targets `POSIX.1-2024` and silently permits
-  `pipefail`, `$'...'`, and `\<`/`\>`/`-ot`/`-nt`/`-ef` in `[ ... ]` with no
-  `POSIX.1-2017` switch, `shellcheck` **must never** serve as the primary
-  `POSIX.1-2017` gate; `PR-3` and `VR-4` own that guarantee.
+  `pipefail`, `$'...'`, and `-ot`/`-nt`/`-ef` in `[ ... ]` with no
+  `POSIX.1-2017` switch (while still warning on `\<`/`\>`, `read -d`, and
+  `local`), `shellcheck` **must never** serve as the primary `POSIX.1-2017`
+  gate; `PR-3` and `VR-4` own that guarantee.
 - **VR-6 (Adversarial Input Suite):** Execution tests cover paths/values with
   spaces, single and double quotes, literal `$()` / backticks, `*` globs,
   leading dashes (`-rf`), poisoned `CDPATH`, zero-argument `"$@"` and empty

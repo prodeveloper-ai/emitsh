@@ -1,0 +1,1149 @@
+# Architecture Specification - `emitsh`
+
+This document defines the technical architecture, type-level encoding, AST
+model, compiler pipeline, macro boundaries, and verification harness for
+**`emitsh` v1** (`POSIX.1-2017` + `Bash 3.2+` + orthogonal utility
+capabilities), designed to satisfy `REQUIREMENTS.md` and `VISION.md`.
+
+---
+
+## 1. Architectural Principles
+
+Design decisions follow `VISION.md` paired with the **Principle of Least Power**
+(selecting the simplest Scala 3.3 LTS mechanism capable of enforcing each
+requirement):
+
+1. **Plain Immutable Data Over Higher-Kinded Abstractions:** The AST is plain
+   immutable `enum` / `case class` data - no Free Monads, no tagless-final `F[_]`,
+   and no third-party FP frameworks (`NFR-1`).
+2. **Types First, Validator Macros Only at Leaves:** Target lattices,
+   capabilities, phantom types, variance, `Silent` chaining, capture fallbacks,
+   and single-word vs. multi-word spread separation are pure Scala types. Macros
+   are restricted strictly to **leaf compile-time validation** (identifier
+   regexes, reserved words, literal bounds, heredoc delimiter scans, `typedLit`
+   type checks) and never rewrite control flow or synthesize hidden runtime
+   behavior.
+3. **Scoped Local Mutability, Pure Boundaries:** `Builder` and the compiler
+   pipeline use private, tightly scoped `ListBuffer` accumulators internally,
+   exposing strictly immutable ASTs and pure `Either` results at API boundaries.
+4. **Explicit Dependencies Over Ambient Magic:** Target selection and capability
+   opt-ins are always explicit values in user code, with no silent default
+   targets (`PR-1`) and no global `given Conversion`s. Library `Namespace`
+   supports optional contextual `given Namespace` scoping (`AR-5`, defaulting
+   to unprefixed names) without introducing ambient target defaults.
+5. **No Speculative v1.1 Abstraction:** v1 models `POSIX.1-2017`, `Bash 3.2+`,
+   and orthogonal capabilities cleanly without unused generic AST hooks for
+   `Bash 4.4+`. Adding Tier 2 nodes in v1.1 is a compiler-guided refactor over
+   internal AST `enum`s.
+
+---
+
+## 2. Module & Package Topology
+
+```text
+emitsh/
+├── emitsh-core/                 # Zero third-party runtime deps (Scala 3.3 LTS stdlib only)
+│   └── src/main/scala/emitsh/
+│       ├── target/               # ShellTarget lattice, Capability, CapSpec, Target entrypoints
+│       ├── types/                # Open Str hierarchy, Expr, Var, EnvVar, Spread, ArrayVar
+│       ├── ast/                  # Immutable AST internals (private[emitsh]); public unit handles
+│       ├── macros/               # Leaf validator macros (identifiers, literals, typedLit)
+│       ├── dsl/                  # Builder[+T, +C], core builtins, Namespace, ShFn
+│       ├── bash32/               # Tier 1 Bash 3.2+ operations (emitsh.bash32.*)
+│       ├── ext/                  # Public library extension factories & capability declarations
+│       └── compiler/             # 4-stage pipeline: Link, Transform, Verify, Render, Config
+├── emitsh-test/                 # Depends on emitsh-core; test helpers for downstream & core
+│   └── src/main/scala/emitsh/test/
+│       ├── HostAssert.scala      # Pure CR-1 compile, error-code, and snapshot assertions (VR-7)
+│       ├── ShRunner.scala        # Isolated ShFn & Script execution + PATH stubs (VR-3)
+│       ├── DiffRunner.scala      # Legacy vs. emitsh differential test harness (IR-4)
+│       ├── ShellMatrix.scala     # Pinned multi-shell discovery & ShellCheck helper (VR-4/5)
+│       └── Adversarial.scala     # Shared VR-6 adversarial input fixtures
+├── docs/                         # Refusal registry, target onboarding, contributor guide (NFR-3/5)
+└── examples/                     # Acceptance benchmarks & multi-library demo (not published in core)
+    ├── benchmark-launcher/       # Benchmark 1: POSIX.1-2017 universal launcher
+    ├── benchmark-flags-config/   # Benchmark 2: POSIX.1-2017 + Mktemp flag parser & heredocs
+    ├── benchmark-bash32/         # Benchmark 3: Bash 3.2+ arrays, [[ ]], pipefail, NUL read
+    ├── demo-libs/                # Benchmark 4: Independent namespaced POSIX wrapper libs
+    └── benchmark-interop/        # Benchmark 5: Library mode + externShFn + diff testing
+```
+
+- **Visibility boundary (`private[emitsh]`):** Raw AST nodes,
+  `Var`/`EnvVar`/`ArrayVar` constructors, `ScopeId`, and `Builder` mutation
+  methods are `private[emitsh]`. Authoring-level types (`Target`, `CapSpec`,
+  `ShFn`, `CompilationUnit`, `Script`, `Library`, `ErrorCode`, `ScriptError`)
+  are public with `private[emitsh]` constructors. Because Scala 3.3 LTS lacks
+  `@publicInBinary` (`NFR-1`) and forbids calling `private[emitsh]`
+  constructors directly from `inline` methods, validator macros return `opaque`
+  validated tokens passed to public DSL methods. External consumers and
+  external negative compile tests (`VR-1`) live outside package `emitsh`.
+- **Single-file `scala-cli` ergonomics (`NFR-3`):** Explicit named top-level
+  `export` clauses in `package emitsh` (not wildcard package exports, which
+  Scala 3 rejects) re-export `Target`, core types, DSL operations, `Caps`,
+  `Namespace`, `CompileConfig`, and `EmitSh.compile` so one `import emitsh.*`
+  suffices. Because Scala 3 wildcard imports omit `given` instances, the default
+  `Namespace.none` is resolved via `object Namespace` companion implicit scope
+  (or a default `using` parameter on `shFn*`) so callers do not need
+  `import emitsh.given`. Bash 3.2+
+  operations live exclusively in `emitsh.bash32.*`, keeping POSIX autocomplete
+  clean.
+
+---
+
+## 3. Type-Level Architecture
+
+### 3.1 One-Way Target Lattice & Orthogonal Capabilities (`PR-1`–`PR-5`)
+
+Shell targets form a linear subtyping hierarchy; utility capabilities form an
+orthogonal intersection lattice:
+
+```scala
+package emitsh.target
+
+sealed trait ShellTarget
+sealed trait Posix2017 extends ShellTarget
+sealed trait Bash32    extends Posix2017
+sealed trait Bash44    extends Bash32 // Type-level placeholder for v1.1; no v1 emitter yet
+
+trait Capability
+trait Mktemp extends Capability // Built-in FR-28 capability; external tools use declareCapability (AR-7)
+```
+
+Runtime target and capability metadata travels alongside compile-time phantom
+types in lightweight value tokens, requiring zero macros or reflection to render
+`PR-2` portability headers or `FR-29` optional startup probes:
+
+```scala
+enum TargetId(val headerId: String, val shebang: String):
+  case Posix2017 extends TargetId("posix-2017", "#!/bin/sh")
+  case Bash32    extends TargetId("bash-3.2+",  "#!/usr/bin/env bash")
+  case Bash44    extends TargetId("bash-4.4+",  "#!/usr/bin/env bash")
+
+final case class CapEntry private[emitsh] (
+    id: String,
+    startupCheck: Option[Ast.AndOr] = None,
+)
+
+final class CapSpec[C <: Capability] private[emitsh] (
+    private[emitsh] val entries: Vector[CapEntry]
+):
+  def ids: Vector[String] = entries.map(_.id)
+  def &[C2 <: Capability](other: CapSpec[C2]): CapSpec[C & C2] =
+    new CapSpec[C & C2]((entries ++ other.entries).distinctBy(_.id).sortBy(_.id))
+
+object Caps:
+  val none: CapSpec[Capability] = new CapSpec(Vector.empty)
+  val mktemp: CapSpec[Mktemp]   = new CapSpec(Vector(CapEntry("mktemp")))
+
+final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
+    val targetId: TargetId,
+    val caps: CapSpec[C],
+):
+  def withCaps[C2 <: Capability](extra: CapSpec[C2]): Target[T, C & C2] =
+    new Target[T, C & C2](targetId, caps & extra)
+  def script(body: Builder[T, C] ?=> Unit): Script[T, C] = ...
+  def library(exports: ShFn[T, C, ?, ?]*): Library[T, C] = ...
+
+object Target:
+  val Posix2017: Target[Posix2017, Capability] = new Target(TargetId.Posix2017, Caps.none)
+  val Bash32:    Target[Bash32, Capability]    = new Target(TargetId.Bash32, Caps.none)
+```
+
+### 3.2 Covariant `Builder[+T, +C]` & Parameter-List Inference Rule
+
+`Builder` is **covariant** in both `T` and `C`:
+
+```scala
+@scala.annotation.implicitNotFound(
+  "This construct or library requires target ${T} with capabilities ${C}, " +
+    "which the enclosing block does not provide. Choose a target that includes " +
+    "it or opt in with withCaps; a target is never widened silently (PR-3..PR-5)."
+)
+final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
+    private[emitsh] val targetId: TargetId,
+    private[emitsh] val caps: CapSpec[?],
+    private[emitsh] val rootScopeId: ScopeId, // Enclosing Script or ShFn root (Stage 2 hygiene)
+    private[emitsh] val scopeId: ScopeId,     // Current lexical block (Stage 3 scope checks)
+    private[emitsh] val fnContext: Option[String],
+)
+```
+
+Because `Builder[+T, +C]` is covariant:
+- `Builder[Bash32, Mktemp & Timeout]` is a subtype of
+  `Builder[Posix2017, Capability]`, `Builder[Posix2017, Mktemp]`, and
+  `Builder[Bash32, Capability]`.
+- `Builder[Posix2017, Capability]` is **not** a subtype of
+  `Builder[Bash32, Capability]` (blocks Bash constructs and Bash libraries in
+  POSIX scripts, `PR-3`/`PR-4`) and **not** a subtype of
+  `Builder[Posix2017, Mktemp]` (blocks `mktempDir` without opt-in, `PR-5`).
+- Operations declare their exact minimum requirements cleanly with no wildcards:
+  - POSIX operation: `(using Builder[Posix2017, Capability])`
+  - Bash 3.2+ operation: `(using Builder[Bash32, Capability])`
+  - `mktemp` helper: `(using Builder[Posix2017, Mktemp])`
+  - Calling a `ShFn[ReqT, ReqC, ...]`: `(using Builder[ReqT, ReqC])`
+
+> **Critical Scala 3.3 LTS Inference Rule for Block Combinators:**
+> Any combinator that opens a child block (`when`, `loopWhile`, `forEach`,
+> `subshell`, `group`, `matchOn`, `onTrap`) **must place `(using b: Builder[T, C])`
+> in a parameter list *before* `(body: Builder[T, C] ?=> Unit)`**:
+>
+> ```scala
+> final class WhenBranch[T <: ShellTarget, C <: Capability] private[emitsh] (...):
+>   def elif(cond: Cond)(body: Builder[T, C] ?=> Unit): WhenBranch[T, C]
+>   def otherwise(body: Builder[T, C] ?=> Unit): Unit
+>
+> def when[T <: ShellTarget, C <: Capability](cond: Cond)(using
+>     b: Builder[T, C]
+> )(body: Builder[T, C] ?=> Unit): WhenBranch[T, C]
+> ```
+>
+> Placing `using b` first fixes `T` and `C` to the enclosing scope's exact
+> target and capabilities before `body` is typechecked, while remaining
+> completely invisible at call sites (`when(isDir(p)): ...`). This ordering
+> preserves covariant `Builder[+T, +C]` inference, capability intersections,
+> nested block combinators, and `@implicitNotFound` refusal diagnostics on
+> Scala 3.3 LTS and newer.
+
+### 3.3 Open Phantom Type Hierarchy (`SR-1`, `SR-2`, `SR-11`)
+
+```scala
+package emitsh.types
+
+trait Str                         // Open! External libs write: trait GitSha extends Str
+sealed trait Num    extends Str
+sealed trait Path   extends Str
+sealed trait Silent extends Str
+
+// Single-word shell expression (covariant)
+sealed trait Expr[+A <: Str]
+
+// Specialized fallible capture subtype - sole owner of `orElse` (SR-7)
+final class Capture[+A <: Str] private[emitsh] (
+    private[emitsh] val commands: Ast.AndOr
+) extends Expr[A]:
+  infix def orElse[T <: ShellTarget, C <: Capability](using
+      Builder[T, C]
+  )(fallback: Builder[T, C] ?=> Unit): WithFallback[A] = ... // Supports infix `capture(...) orElse exit(1)`
+
+// Result of Capture.orElse: define and := emit `name=$(...) || fallback` (SR-7)
+final class WithFallback[+A <: Str] private[emitsh] (
+    private[emitsh] val capture: Capture[A],
+    private[emitsh] val fallback: List[Ast.Stmt],
+)
+
+// Covariant supertype for read-only parameter expansions (${v:-w}, ${1:-w}, ${#v}) (SR-2, FR-4)
+sealed trait ParamRef[+A <: Str] extends Expr[A]:
+  def name: String
+
+// Read-only positional parameter ($1..$N) inside scripts and ShFn bodies (FR-2)
+final class PositionalParam[+A <: Str] private[emitsh] (
+    val index: Int
+) extends ParamRef[A]:
+  def name: String = index.toString
+
+// Local initialized variable - INVARIANT in A, private constructor (SR-2, SR-3)
+final class Var[A <: Str] private[emitsh] (
+    val name: String,
+    private[emitsh] val ownerScopeId: ScopeId,
+) extends ParamRef[A]
+
+// Explicit external environment variable - INVARIANT in A, valid in `unset` (SR-4, FR-16)
+final class EnvVar[A <: Str] private[emitsh] (
+    val name: String
+) extends ParamRef[A]
+
+// Bash 3.2+ typed indexed array - INVARIANT in A (FR-18)
+final class ArrayVar[A <: Str] private[emitsh] (
+    val name: String,
+    private[emitsh] val ownerScopeId: ScopeId,
+):
+  def apply(index: NumArg)(using Builder[Bash32, Capability]): Expr[A] = ...
+  def length(using Builder[Bash32, Capability]): Expr[Num] = ...
+  def all(using Builder[Bash32, Capability]): Spread[A] = ...
+  def append(items: (Expr[A] | Spread[A])*)(using Builder[Bash32, Capability]): Unit = ...
+  def update(index: NumArg, value: Expr[A])(using Builder[Bash32, Capability]): Unit = ...
+
+// Multi-word expansion ("$@", "${arr[@]}") - NOT a subtype of Expr[A]! (SR-11)
+sealed trait Spread[+A <: Str]
+
+// Word-preserving forwarding of all positional arguments: ${1+"$@"} (FR-2, SR-11)
+val allArgs: Spread[Str] = ...
+```
+
+**Local Authoring Union Types (Least Power - No Global `Conversion`s):**
+
+```scala
+type Arg     = Expr[Str] | String | Int
+type WordArg = Arg | Spread[Str]
+type NumArg  = Expr[Num] | Int
+```
+
+- Single-word slots (`define`, `:=`, `Cond`, `matchOn`, `str"..."`, redirection
+  paths) accept `Expr[A]` / `Arg` / `NumArg` and **reject `Spread`** at compile
+  time (`SR-11`).
+- Multi-word slots (`cmd`, `ShFn` variadic calls, `forEach`, `setArgs`) accept
+  `WordArg` or `Spread[A]`.
+
+### 3.4 Typed Command Pipeline & Redirection Effects (`SR-6`, `FR-8`)
+
+```scala
+sealed trait AndOr[+A <: Str]:
+  private[emitsh] def ast: Ast.AndOr
+
+sealed trait Pipeline[+A <: Str] extends AndOr[A]:
+  def |[B <: Str](next: Pipeline[B]): Pipeline[B]
+
+// Public redirection value for custom FDs 0..9 and compound statements (FR-8, FR-20).
+final class RedirectSpec private[emitsh] (private[emitsh] val node: Ast.Redirect)
+
+// Single simple command (Command, FnCall, ExternFnCall, ReadCmd); whole pipes redirect via group.
+sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
+  def redirectStdout(path: Expr[Path]): SilencedCmd         // >  narrows to Silent (FR-8)
+  def appendStdout(path: Expr[Path]): SilencedCmd           // >> narrows to Silent (FR-8)
+  def redirectAllTo(path: Expr[Path], append: Boolean = false): SilencedCmd // >"$p" 2>&1
+  def discardAll: SilencedCmd                               // >/dev/null 2>&1
+  def stdoutToStderr: SilencedCmd                           // 1>&2 narrows to Silent (FR-8)
+  def closeStdout: SilencedCmd                              // 1>&- narrows to Silent (FR-8)
+  def stderrToStdout: MergedCmd                             // 2>&1 widens to Str (FR-8)
+  def redirectStderr(path: Expr[Path]): SingleCmd[A]        // 2> preserves A
+  def stdinFrom(path: Expr[Path]): SingleCmd[A]             // <  preserves A
+  def redirectFd(r: RedirectSpec): MergedCmd                // custom FDs 0..9 widen to Str (FR-8)
+  def hereDoc(hd: HereDoc): SingleCmd[A]                    // <<'EOF' / <<EOF preserves A
+  def hereString(s: Arg)(using Builder[Bash32, Capability]): SingleCmd[A] // <<< (FR-20)
+  def stdinFromProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SingleCmd[A] // < <(p)
+  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd // > >(p)
+
+// FD 1 already redirected away from caller stdout: trailing 2>&1 (>file 2>&1) stays Silent.
+final class SilencedCmd private[emitsh] (private[emitsh] val ast: Ast.AndOr) extends Pipeline[Silent]:
+  def redirectStdout(path: Expr[Path]): SilencedCmd
+  def appendStdout(path: Expr[Path]): SilencedCmd
+  def stdoutToStderr: SilencedCmd
+  def closeStdout: SilencedCmd
+  def stderrToStdout: SilencedCmd
+  def redirectStderr(path: Expr[Path]): SilencedCmd
+  def stdinFrom(path: Expr[Path]): SilencedCmd
+  def redirectFd(r: RedirectSpec): MergedCmd
+  def hereDoc(hd: HereDoc): SilencedCmd
+  def hereString(s: Arg)(using Builder[Bash32, Capability]): SilencedCmd
+  def stdinFromProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd
+  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd
+
+// FD 2 or a custom FD may alias caller stdout (2>&1): later >file stays Str, never Silent.
+final class MergedCmd private[emitsh] (private[emitsh] val ast: Ast.AndOr) extends Pipeline[Str]:
+  def redirectStdout(path: Expr[Path]): MergedCmd
+  def appendStdout(path: Expr[Path]): MergedCmd
+  def stdoutToStderr: MergedCmd
+  def closeStdout: MergedCmd
+  def redirectStderr(path: Expr[Path]): MergedCmd
+  def stdinFrom(path: Expr[Path]): MergedCmd
+  def redirectFd(r: RedirectSpec): MergedCmd
+  def hereDoc(hd: HereDoc): MergedCmd
+  def hereString(s: Arg)(using Builder[Bash32, Capability]): MergedCmd
+  def stdinFromProcess(p: AndOr[?])(using Builder[Bash32, Capability]): MergedCmd
+  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): MergedCmd
+
+final class Command[+A <: Str] private[emitsh] (
+    private[emitsh] val node: Ast.Pipeline.Cmd
+) extends SingleCmd[A]:
+  inline def withEnv(inline name: String, value: Arg): Command[A] // macro validates `name`
+```
+
+`&&` and `||` preserve `Silent` via two focused extensions (`SR-6`):
+
+```scala
+extension (left: AndOr[Silent])
+  @scala.annotation.targetName("silentAndThen")
+  def &&[B <: Str](right: AndOr[B]): AndOr[B] = ...
+
+extension [A <: Str](left: AndOr[A])
+  def &&(right: AndOr[?]): AndOr[Str] = ...
+  def ||(right: AndOr[?]): AndOr[Str] = ...
+```
+
+---
+
+## 4. Core AST Model (`private[emitsh]`)
+
+The AST is completely untyped with respect to phantom types (`Str`/`Path`/`Num`
+are erased after typechecking) and stores explicit structural metadata for the
+4-stage compiler:
+
+```scala
+package emitsh.ast
+
+// Fresh per Script, ShFn, and child block (if/while/for/subshell/group);
+// each FnDef records all ScopeIds created inside its body for Stage 2 hygiene.
+final case class ScopeId(value: Long)
+
+enum ArithExpr:
+  case Lit(value: String)
+  case VarRef(name: String, ownerScopeId: Option[ScopeId])
+  case SpecialParam(symbol: String)
+  case Capture(andOr: AndOr)
+  case Expand(part: WordPart)                                 // (${#v}), (${#arr[@]}), (${arr[i]}), (${v:-0}), RawExpr
+  case BinOp(left: ArithExpr, op: String, right: ArithExpr)
+
+enum ParamOp:
+  case Default(colon: Boolean, word: Word)                    // :- / -
+  case Alt(word: Word)                                        // :+
+  case OrFail(msg: Word)                                      // :? (exits shell on unset/empty)
+  case AssignDefault(word: Word)                              // := (mutates target Var)
+  case Strip(prefix: Boolean, longest: Boolean, pat: CasePattern) // #, ##, %, %%
+  case Length                                                 // ${#v}
+
+enum WordPart:
+  case Lit(value: String)
+  case AnsiC(rawEscaped: String)                              // Bash 3.2+ $'...' (FR-20)
+  case VarRef(name: String, ownerScopeId: Option[ScopeId])    // Some = local Var, None = EnvVar
+  case SpecialParam(symbol: String)                           // "0", "1".., "#", "?", "$"
+  case ParamExpand(target: VarRef | Int, op: ParamOp)         // FR-2/FR-4 (${v:-w}, ${1:-w}, ${#v})
+  case ArrayElem(name: String, ownerScopeId: ScopeId, idx: Word) // Bash 3.2+ ${arr[i]}
+  case ArrayLen(name: String, ownerScopeId: ScopeId)             // Bash 3.2+ ${#arr[@]}
+  case BashSource0                                               // Bash 3.2+ ${BASH_SOURCE[0]}
+  case Capture(andOr: AndOr)                                  // $(...)
+  case Arith(expr: ArithExpr)                                 // $((...))
+  case RawExpr(snippet: String)                               // IR-3 opt-out
+
+final case class Word(parts: List[WordPart])
+
+enum ArgItem:
+  case Single(word: Word)
+  case AllPositional                                          // ${1+"$@"} (FR-2)
+  case AllArray(name: String, ownerScopeId: ScopeId)          // ${arr[@]+"${arr[@]}"} (FR-18)
+
+enum Fd:
+  case Stdin, Stdout, Stderr
+  case Custom(num: Int)                                       // 0..9
+
+enum Redirect:
+  case ToFile(fd: Fd, path: Word, append: Boolean)
+  case FromFile(fd: Fd, path: Word)
+  case Dup(from: Fd, to: Fd, isInput: Boolean = false)        // >& or <& (FR-8)
+  case Close(fd: Fd)
+  case HereDoc(fd: Fd, delimiter: String, body: Either[String, Word])
+  case HereString(word: Word)                                 // Bash 3.2+ <<<
+  case ProcSubIn(fd: Fd, andOr: AndOr)                        // Bash 3.2+ < <(...)
+  case ProcSubOut(fd: Fd, andOr: AndOr)                       // Bash 3.2+ > >(...)
+
+enum Pipeline:
+  case Cmd(env: List[(String, Word)], program: Word, args: List[ArgItem], redirects: List[Redirect])
+  case ReadInto(
+      target: String,
+      ownerScopeId: ScopeId,
+      rawMode: Boolean,
+      nulDelimited: Boolean,
+      redirects: List[Redirect],
+  )
+  case CallFn(fn: FnDef, args: List[ArgItem], redirects: List[Redirect])
+  case CallExternFn(name: String, args: List[ArgItem], redirects: List[Redirect])
+  case Pipe(left: Pipeline, right: Pipeline)
+
+enum AndOr:
+  case Single(p: Pipeline)
+  case And(left: AndOr, right: AndOr)
+  case Or(left: AndOr, right: AndOr)
+
+enum CasePattern:
+  case Glob(pattern: String)                                  // * ? [...] kept active (FR-12)
+  case Literal(value: String)                                 // fully quoted (FR-12)
+
+enum Cond:
+  case FileTest(flag: String, path: Word)                     // -d, -f, -e, -r, -w, -x, -s, -L
+  case StrTest(flag: String, word: Word)                      // -z, -n
+  case StrCmp(left: Word, eq: Boolean, right: Word)           // = / !=
+  case NumCmp(left: Word, op: NumOp, right: Word)             // -eq, -ne, -lt, -le, -gt, -ge
+  case Succeeds(andOr: AndOr)
+  case BashGlobMatch(lhs: Word, pattern: String, negated: Boolean)  // [[ "$a" == pat ]]
+  case BashRegexMatch(lhs: Word, regex: WordPart.VarRef | Int, negated: Boolean) // [[ "$a" =~ $re ]]
+  case Not(inner: Cond)
+  case And(left: Cond, right: Cond)
+  case Or(left: Cond, right: Cond)
+
+enum Stmt:
+  case Run(andOr: AndOr)
+  case Assign(name: String, scopeId: ScopeId, value: Word, fallback: List[Stmt], isLocalDecl: Boolean)
+  case Reassign(name: String, ownerScopeId: Option[ScopeId], value: Word, fallback: List[Stmt]) // None = EnvVar
+  case ArrayDecl(name: String, scopeId: ScopeId, elems: List[ArgItem], isLocalDecl: Boolean)
+  case ArrayAppend(name: String, ownerScopeId: ScopeId, elems: List[ArgItem])
+  case ArraySet(name: String, ownerScopeId: ScopeId, idx: Word, value: Word)
+  case ExportVar(name: String, ownerScopeId: Option[ScopeId]) // Always split from assignment (FR-16)
+  case UnsetEnv(name: String)                                 // Restricted to EnvVar (FR-16)
+  case If(branches: List[(Cond, List[Stmt])], elseBody: List[Stmt], redirects: List[Redirect])
+  case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
+  case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
+  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isLocalDecl: Boolean = false)
+  case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
+  case Subshell(body: List[Stmt], redirects: List[Redirect])
+  case Group(body: List[Stmt], redirects: List[Redirect])
+  case Background(andOr: AndOr, pidVar: Option[(String, ScopeId)], isLocalDecl: Boolean = false) // FR-14 & FR-2 safe $!
+  case Wait(pids: List[Word])
+  case Shift(count: Option[Word])
+  case SetPositional(args: List[ArgItem])                     // set -- ... (FR-13)
+  case ExecRedirects(redirects: List[Redirect])               // exec 3>&1 (FR-8)
+  case Source(path: Word)                                     // . "$path" (IR-2)
+  case Trap(action: List[Stmt], signals: List[Signal])        // FR-15
+  case ResetTrap(signals: List[Signal])                       // trap - SIGNAL
+  case RegisterTempCleanup(varName: String, ownerScopeId: ScopeId) // FR-28 / AR-8
+  case Break(levels: Option[Int])
+  case Continue(levels: Option[Int])
+  case Exit(code: Either[Int, Word])                          // Left = checked host Int (SR-9)
+  case Return(code: Either[Int, Word])
+  case RawSh(snippet: String)                                 // IR-3 opt-out
+```
+
+### Compilation Units (`AR-3`, `CR-5`)
+
+```scala
+final case class FnId(value: Long)
+
+// Lazy body lets a recursive function reference itself before construction finishes and avoids cyclic equality overflow.
+final class FnDef private[emitsh] (
+    val id: FnId,
+    val name: String,             // Already includes Namespace prefix if any
+    val targetId: TargetId,
+    val caps: CapSpec[?],
+    val scopeId: ScopeId,
+    val fixedArity: Int,          // Fixed params before variadic "$@" (AR-2)
+    build: () => (Set[String], Set[ScopeId], List[Stmt]),
+):
+  private lazy val built = build()
+  def locals: Set[String] = built._1       // All Var / ArrayVar / ForIn / ReadInto locals
+  def scopeIds: Set[ScopeId] = built._2    // Root + child ScopeIds owned by this fn
+  def body: List[Stmt] = built._3
+  def capIds: Vector[String] = caps.ids
+
+// Public unit handles (private[emitsh] constructors) re-exported by package emitsh.
+sealed trait CompilationUnit[T <: ShellTarget, C <: Capability]:
+  def targetId: TargetId
+  def caps: CapSpec[?]
+  def capIds: Vector[String] = caps.ids
+
+final class Script[T <: ShellTarget, C <: Capability] private[emitsh] (
+    val targetId: TargetId,
+    val caps: CapSpec[?],
+    private[emitsh] val rootScopeId: ScopeId,
+    private[emitsh] val main: List[Stmt],
+    private[emitsh] val extraFns: List[FnDef] = Nil, // Emitted when deadCodeElimination = Some(false) (CR-5)
+) extends CompilationUnit[T, C]:
+  def withExtraFns(fns: ShFn[T, C, ?, ?]*): Script[T, C] =
+    new Script(targetId, caps, rootScopeId, main, extraFns ++ fns.map(_.fnDef))
+
+final class Library[T <: ShellTarget, C <: Capability] private[emitsh] (
+    val targetId: TargetId,
+    val caps: CapSpec[?],
+    private[emitsh] val exports: List[FnDef],        // Explicit AR-3 roots for Sourceable Library Mode
+) extends CompilationUnit[T, C]
+```
+
+---
+
+## 5. Public Authoring & Extension API
+
+### 5.1 Explicit Target Entrypoints (`PR-1`, `PR-5`)
+
+There is no bare `script:` entrypoint without a target. Authors always choose
+their target explicitly:
+
+```scala
+// Standalone scripts
+val posixLauncher: Script[Posix2017, Capability] =
+  Target.Posix2017.script:
+    val baseDir = define("baseDir", capture(cd(capture(dirname(scriptPath))) && pwd()) orElse exit(1))
+    run(cmd("claude", str"--add-dir=${baseDir / "sub"}", allArgs))
+
+val withTemp: Script[Posix2017, Mktemp] =
+  Target.Posix2017.withCaps(Caps.mktemp).script:
+    val tmp = mktempDir("work")
+    run(cmd("printf", "%s\n", tmp))
+
+val bashTool: Script[Bash32, Capability] =
+  Target.Bash32.script:
+    val items = defineArray[Str]("items", "alpha", "beta gamma")
+    run(cmd("printf", "%s\n", items.all))
+
+// Sourceable library (emits only exported ShFns + transitive helpers, no shebang/set)
+val myLib: Library[Posix2017, Capability] =
+  Target.Posix2017.library(git.ensureClean, git.revParseHeadFn)
+```
+
+- A bare `inline def script(...)` stub exists solely to abort compilation via
+  `scala.compiletime.error` with a `PR-1` message naming `Target.Posix2017` and
+  `Target.Bash32`. Typing the body with `Builder[Nothing, Nothing]` satisfies
+  all target and capability requirements via covariance so well-typed bodies
+  report only `PR-1`, while type errors or unknown names in the body fail
+  typechecking before `scala.compiletime.error` fires.
+- `Target[T, C].library(exports: ShFn[T, C, ?, ?]*)` accepts only functions
+  whose target and capability requirements are satisfied by `T` and `C` via
+  contravariance (`PR-4`, `PR-5`), so exporting a `Bash32` function from a
+  `Posix2017` library fails at compile time.
+- `Script[T, C].withExtraFns(fns: ShFn[T, C, ?, ?]*): Script[T, C]` attaches
+  extra `ShFn`s (enforcing `PR-4` and `PR-5` via contravariance); they are
+  emitted when `deadCodeElimination = Some(false)` (`CR-5`).
+
+### 5.2 Contextual `Namespace` & `ShFn` Definitions (`AR-2`, `AR-5`)
+
+`ShFn[-ReqT <: ShellTarget, -ReqC <: Capability, Args, +Out <: Str]` is
+contravariant in `ReqT` and `ReqC`, so a stricter-target function is a subtype
+of a wider-target one. Calling it requires `(using Builder[ReqT, ReqC])`,
+enforcing `PR-4` and `PR-5` at every call site
+and library export. Optional contextual `Namespace` (`AR-5`, defaulting to
+`Namespace.none` via `object Namespace` companion implicit scope so
+`import emitsh.*` suffices without `import emitsh.given`) prefixes function
+names automatically without duplicating targets:
+
+```scala
+final class ShFn[-ReqT <: ShellTarget, -ReqC <: Capability, Args, +Out <: Str] private[emitsh] (
+    private[emitsh] val fnDef: Ast.FnDef
+) // apply overloads require (using Builder[ReqT, ReqC]) and return Pipeline[Out]
+
+object git:
+  given Namespace = Namespace("git") // Compile-time validated [A-Za-z_][A-Za-z0-9_]*
+
+  // Library targets POSIX.1-2017 -> composes into POSIX.1-2017, Bash 3.2+, and Bash 4.4+
+  val ensureClean: ShFn[Posix2017, Capability, Unit, Silent] =
+    Target.Posix2017.shFn0[Silent]("ensure_clean"):
+      when(!succeeds(cmd("git", "diff", "--quiet"))):
+        run(printf("%s\n", "Working tree is dirty").stdoutToStderr)
+        exit(1)
+
+// Unnamespaced helper for a local script (uses Namespace.none)
+val resolveDir = Target.Posix2017.shFn1[Path, Path]("resolve_dir"): inputPath =>
+  val dir = define("dir", capture(dirname(inputPath)) orElse exit(1))
+  run(cd(dir) && pwd())
+```
+
+- `Target[T, C].shFn0`..`shFn3` and `shFnVarargs` bind typed `$1..$N` (and
+  `allArgs: Spread[Str]`) inside a lazy `FnDef` (supporting `lazy val`
+  recursion). Variadic functions with `N > 0` fixed parameters bind `$1..$N` to
+  hygienic locals and emit `shift N` before the body so `allArgs` forwards only
+  the variadic tail (`AR-2`).
+- `Target[T, C].externShFn0..N` and `externShFnVarargs` (`IR-2`) construct a
+  distinct `ExternShFn[-ReqT, -ReqC, Args, +Out]` backed by
+  `Ast.Pipeline.CallExternFn`. It ignores `Namespace` (keeping legacy names
+  exact), cannot be passed to `Target.library`, and returns `SingleCmd[Out]`
+  when called with `(using Builder[ReqT, ReqC])`.
+- Every `emitsh.bash32.*` constructor (`defineArray`, `ansiC`, `bashSource0`,
+  `matchesGlob`, `matchesRegex`, `readNul`, `whileReadNul`, `hereString`,
+  `procSubIn`, `procSubOut`) requires `(using Builder[Bash32, Capability])` so
+  `scalac` rejects Bash 3.2+ expressions and conditions in `POSIX.1-2017`
+  blocks (`PR-3`).
+
+### 5.3 Safe Public Extension Factories (`AR-6`, `FR-29`)
+
+External libraries (`emitsh-git`, `emitsh-ip`, `emitsh-claude`) live in
+their own repositories and use `emitsh.ext.*`:
+
+```scala
+package emitsh.ext
+
+def typedCmd[A <: Str](program: String, args: WordArg*): Command[A]
+def typedCmd[A <: Str](program: Expr[Path], args: WordArg*): Command[A]
+def silentCmd(program: String, args: WordArg*): Command[Silent]
+def silentCmd(program: Expr[Path], args: WordArg*): Command[Silent]
+
+// Validator macro requires a concrete open user subtype of Str (AR-6)
+inline def typedLit[A <: Str](value: String): Expr[A] = ...
+
+// Declare a custom host utility capability with optional startup probe (FR-29)
+inline def declareCapability[C <: Capability](
+    inline id: String,
+    startupCheck: Option[AndOr[?]] = None,
+): CapSpec[C] = ...
+```
+
+Direct `cmd(...)` calls remain an untyped escape hatch and do not enforce
+capability declarations; capability gating applies to typed wrappers (`NFR-5`).
+
+### 5.4 Explicit Opt-Outs (`IR-3`, `FR-30`)
+
+- `unsafeRawSh(snippet: String)(using Builder[Posix2017, Capability]): Unit`
+  and `unsafeRawExpr[A <: Str](snippet: String): Expr[A]` emit raw target code
+  accompanied by `# emitsh:raw` by default (configurable in `CompileConfig`).
+  Raw snippets are opaque to the compiler and bypass `PR-3` target-boundary
+  checks by construction (`IR-3`, `NFR-5`).
+- `readLine(v: Var[Str]): SingleCmd[Silent]` emits `IFS= read -r v` by default,
+  `readLineRaw(v: Var[Str]): SingleCmd[Silent]` opts out to `read v` (`FR-30`),
+  and `readNul(v: Var[Str])(using Builder[Bash32, Capability]): SingleCmd[Silent]`
+  emits `IFS= read -r -d '' v` (`FR-21`). All three require an existing `Var[Str]`
+  and work inside `loopWhile(succeeds(...))` under `set -e` (pipeline use is
+  rejected in Stage 3; see Section 7.3). Statement helpers `defineRead("line")` /
+  `defineReadRaw` / `defineReadNul` (returning `Var[Str]`) and
+  `whileRead("line", redirects*) { line => ... }` / `whileReadRaw` /
+  `whileReadNul` lower to a pre-initialized `Stmt.Assign(..., Lit(""))` before
+  the read or `Stmt.While` loop, so Bash 3.2+ functions emit `local line` once
+  before the loop (`SR-3`, `FR-22`). `whileRead*` emits `while IFS= read ...; do`
+  without hidden trailing-record guards; authors handling unterminated final
+  records write `loopWhile(succeeds(readLine(v)) || !isEmpty(v))` explicitly.
+
+### 5.5 Core Builtins & Remaining DSL Surface (`AR-7`, `FR-4`, `FR-10`–`FR-16`, `FR-28`)
+
+- **Core builtins (`AR-7`, `SR-10`):** `cd(p: Expr[Path]): Command[Silent]`
+  (emits `CDPATH= cd --`), `pwd(): Command[Path]` (emits `pwd -P`), `trueCmd`,
+  `falseCmd`, `commandCheck(name)`, `dirname(p): Command[Path]` and
+  `basename(p): Command[Str]` (both emit `--`), and `printf` / `echo` (output
+  helpers lower to `printf`, never shell `echo`).
+- **Portable temp directory (`FR-28`):** `mktempDir(prefix: String)(using
+  Builder[Posix2017, Mktemp]): Var[Path]` validates `prefix` (no `/` or
+  whitespace), emits `mktemp -d "${TMPDIR:-/tmp}/prefix.XXXXXX"`, and records
+  `RegisterTempCleanup`.
+- **Parameter expansions (`FR-4`, `SR-7`):** Read-only methods on `ParamRef[+A]`
+  (`orDefault`, `orDefaultUnset`, `alt`, `orFail`, `stripPrefix`,
+  `stripLongestPrefix`, `stripSuffix`, `stripLongestSuffix`, `length`; the name
+  `orElse` stays exclusive to `Capture[A]` per `SR-7`) plus type-safe
+  `assignDefault` on invariant `Var[A]` and `EnvVar[A]`.
+- **Control flow, compound redirects & env (`FR-8`, `FR-10`–`FR-16`, `FR-20`):**
+  `when(...).elif(...).otherwise(...)`, `loopWhile`, `loopUntil`, `forEach`,
+  `matchOn(x)(caseOf(glob("-*"), lit("*")) { ... })` (raw tuples are forbidden
+  because a context-function body inside a Scala tuple literal evaluates eagerly
+  in the enclosing block and silently emits empty arms), `subshell`, `group`,
+  and `execRedirects` accept `RedirectSpec` values (files, heredocs, custom FDs
+  `0..9`, and `Bash32`-gated `hereString`, `procSubIn`, `procSubOut` for
+  `done < <(...)` loops); `breakLoop`, `continueLoop`; `shift`, `setArgs`;
+  `background(andOr)` returning a typed `Var[Num]` PID handle (`FR-2`),
+  `waitFor`; `onTrap(Signal.*)` / `resetTrap` for `Signal` (`EXIT`, `INT`, `TERM`,
+  `HUP`, `QUIT`); `EnvVar.:=`, `exportVar` (on `EnvVar[A]` and script-level
+  `Var[A]`), `unsetEnv(e: EnvVar[A])`, `exit`, `returnCode`.
+
+---
+
+## 6. Compile-Time Guardrails (Validator Macros Only)
+
+Every macro in `emitsh-core` lives in `emitsh.macros`, inspects only literal
+arguments or a single type argument, and either aborts compilation with an
+actionable remediation hint or returns an `opaque` validated token (avoiding
+`@publicInBinary`, which Scala 3.3 LTS lacks) or the validated
+expression unchanged.
+
+| Macro | Call Sites | Compile-Time Rule Enforced | Req ID |
+| :--- | :--- | :--- | :--- |
+| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `withEnv`, `defineRead*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`OPTIND`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). `envVar` checks only syntax so read-only shell vars remain readable, and `withEnv("IFS", ...)` stays legal. | `SR-5` |
+| `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), and Bash declaration builtins (`local`, `declare`, `typeset`). | `SR-5` |
+| `IdentMacro.checkNamespace` | `Namespace(prefix)` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`. | `SR-5`, `AR-5` |
+| `IdentMacro.checkCapId` | `declareCapability[C]` | Literal `id` matching `[a-z0-9][a-z0-9._-]*` (clean, greppable header token); rejects `C =:= Capability` or `C <:< Mktemp` so external libraries cannot forge core capability types. | `PR-2`, `FR-29` |
+| `LiteralMacro.checkExitCode` | `exit(code: Int)`, `returnCode(code: Int)` | When `code` is a compile-time literal, enforces `0 <= code <= 255`. (Non-literal runtime `Int` values are stored in `Left(code)` and validated in Stage 3.) | `SR-9` |
+| `LiteralMacro.checkHereDoc` | `hereDocLiteral(delim, body)`, `hereDocExpanded(delim, expr)` | Validates `delim` matches `[A-Za-z_][A-Za-z0-9_]*`, and for literal bodies scans `body.linesIterator` to reject standalone `delim` lines. | `SR-9`, `FR-9` |
+| `LiteralMacro.checkAnsiC` | `ansiC(escaped)` | Validates literal `$'...'` escape sequences and rejects NUL escapes (`\0`, `\x00`, `\u0000`, `\U00000000`, `\c@`) that shell words cannot hold. | `FR-20` |
+| `TypeMacro.checkCustomStr[A]` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, `Nothing`, and `Any`. | `SR-1`, `AR-6` |
+
+---
+
+## 7. Four-Stage Non-Short-Circuiting Compiler Pipeline
+
+### 7.1 Public Entrypoint & Zero-Dependency Error Model (`CR-1`, `CR-2`)
+
+```scala
+package emitsh.compiler
+
+final case class Nel[+A](head: A, tail: List[A]):
+  def toList: List[A] = head :: tail
+
+enum ErrorCode(val id: String):
+  case DuplicateFnName         extends ErrorCode("ES001")
+  case HeredocCollision        extends ErrorCode("ES002")
+  case UnreachableStmt         extends ErrorCode("ES003")
+  case InvalidControlFlow      extends ErrorCode("ES004")
+  case RecursivePosixLocals    extends ErrorCode("ES005")
+  case HygieneCollision        extends ErrorCode("ES006")
+  case CrossScopeVarLeak       extends ErrorCode("ES007")
+  case InvalidExitCode         extends ErrorCode("ES008")
+  case TrapConflict            extends ErrorCode("ES009")
+  case TargetBoundaryViolation extends ErrorCode("ES010")
+  case SplitLocalViolation     extends ErrorCode("ES011")
+  case TempDirWithoutCleanup   extends ErrorCode("ES012")
+  case UnusedPureVar           extends ErrorCode("ES013")
+  case DuplicateLocalVar       extends ErrorCode("ES014")
+  case RepeatedPosixTempDir    extends ErrorCode("ES015")
+  case SubshellTempDir         extends ErrorCode("ES016")
+  case ReadInPipeline          extends ErrorCode("ES017")
+  case InvalidRedirectFd       extends ErrorCode("ES018")
+
+enum AuditRule(val code: ErrorCode):
+  case TempDirWithoutCleanup extends AuditRule(ErrorCode.TempDirWithoutCleanup)
+
+final case class ScriptError(
+    code: ErrorCode,
+    message: String,
+    context: String,    // e.g. "fn:resolve_dir", "script:main", "var:tmpDir"
+    hint: String,       // Concrete remediation for humans and coding agents
+)
+
+object EmitSh:
+  def compile[T <: ShellTarget, C <: Capability](
+      unit: CompilationUnit[T, C],
+      config: CompileConfig = CompileConfig.default,
+  ): Either[Nel[ScriptError], String]
+```
+
+Internally, `EmitSh.compile` allocates one local `val errors = ListBuffer.empty[ScriptError]`
+and passes it through Stages 1, 2, and 3 **without short-circuiting** (`CR-1`,
+`CR-2`). Stage 4 (`render`) runs only if `errors.isEmpty`:
+
+```text
+CompilationUnit[T, C] + CompileConfig
+  │
+  ▼  Stage 1: Link & Hoist (link.scala)
+     - Discover ShFn graph transitively from AR-3 roots (main, library exports,
+       Script.extraFns when deadCodeElimination = Some(false) per CR-5, plus
+       active CapEntry.startupCheck trees when emitCapabilityGuard = true)
+     - Deduplicate FnDefs by FnId, or by matching (targetId, capIds, fixedArity)
+       and cycle-safe structural equality under an owned-ScopeId bijection
+       (preserving external ScopeIds so SR-3 leaks are never erased)
+     - Record DuplicateFnName on conflicting bodies (keep first to continue analysis)
+     - Topological sort (helpers before callers; deterministic lexical tie-break & cycle order)
+  │
+  ▼  Stage 2: Hygiene, Trap Synthesis & DCE Planning (transform.scala)
+     - POSIX.1-2017 fns (even inside Bash scripts): prefix locals as _${fnName}_${varName} (AR-4)
+     - Bash 3.2+ fns: mark Assign, ArrayDecl, ForIn, and Background locals for split `local` (FR-22)
+     - Synthesize AR-8 cleanup handler & EXIT/INT/TERM traps for RegisterTempCleanup nodes
+     - Identify unused side-effect-free Assigns with zero reads or writes
+       (Reassign/ReadInto/ExportVar/RegisterTempCleanup) and no Capture/RawExpr/
+       AssignDefault/OrFail; apply pruning only after Stage 3 finishes verification
+  │
+  ▼  Stage 3: Static Verification & Audits (verify.scala)
+     - Accumulate ALL CR-3 invariants + SR-2 duplicate local check + SR-3 cross-scope check
+       + SR-9 runtime int check + AR-8 trap conflict check + CR-4 audits into `errors`
+  │
+  ├── errors.nonEmpty ──► Left(Nel(errors.head, errors.tail.toList))
+  │
+  ▼  errors.isEmpty ──► Stage 4: Target Renderer (render.scala)
+     - Emit header (shebang, PR-2 contract comment, protective `set`, optional guards)
+     - Render hoisted functions, cleanup helper, and main body deterministically (CR-6)
+  │
+  ▼  Right(renderedShell: String)
+```
+
+### 7.2 Stage 2 Details: Hygiene & Trap Composition (`AR-4`, `AR-8`, `FR-28`)
+
+1. **Variable Hygiene (`AR-4`):**
+   - Every `FnDef` with `targetId == Posix2017` (including POSIX library
+     functions imported into a `Bash 3.2+` script) rewrites every
+     `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
+     operand, `Assign`, `Reassign`, `ForIn`, `ReadInto`, `Background.pidVar`,
+     and `RegisterTempCleanup` whose `ownerScopeId` is in `fn.scopeIds` from `v`
+     to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
+     `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
+     so hygiene never exports a mangled `_fn_VAR` name.
+   - Every `FnDef` with `targetId == Bash32` retains clean local names and sets
+     `isLocalDecl = true` on `Assign`, `ArrayDecl`, `ForIn`, and `Background`
+     (when `pidVar` is `Some`); Stage 4 emits `local v` (or `local -a arr`) on
+     its own line before each statement (never `local v=$(cmd)`, guaranteeing
+     `FR-22` / SC2155 safety). `ReadInto` carries no `isLocalDecl` because
+     `defineRead*` and `whileRead*` declare via a preceding `Assign`.
+2. **Trap Composition (`AR-8`, `FR-28`):**
+   - `mktempDir(prefix)` always emits `mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX"`
+     (`FR-28`, never bare `mktemp -d`, `-t`, `--suffix`, or non-trailing `X`
+     runs) after hygiene has renamed variables.
+   - In **Standalone Mode**, if one or more `RegisterTempCleanup(varName, scopeId)`
+     nodes exist:
+     - On `POSIX.1-2017`: pre-initialize each post-hygiene temp variable to `''`
+       at startup (preventing `set -u` failure if `INT` fires early) and
+       synthesize `_emitsh_cleanup()` removing registered vars in **reverse
+       order** with `[ -n "$_v" ] && { rm -rf -- "$_v" || :; }`, guarded by
+       `_emitsh_cleaned=0` for idempotency and ending with `:` so an empty last
+       variable never makes the cleanup helper return non-zero.
+     - On `Bash 3.2+`: initialize `_emitsh_tmpdirs=()`, append each created
+       dir via `_emitsh_tmpdirs+=("$var")`, and guard `_emitsh_cleanup()`
+       with `_emitsh_cleaned=0` and `${#_emitsh_tmpdirs[@]}` (e.g.,
+       `[ "${#_emitsh_tmpdirs[@]}" -gt 0 ]` or iterating from
+       `i=${#_emitsh_tmpdirs[@]}` while `[ "$i" -gt 0 ]`), using
+       `rm -rf -- "$_v" || :` and ending with `:`, because
+       `${#_emitsh_tmpdirs[@]}` evaluates to `0` safely under `set -u` on Bash
+       3.2 through 5.2 (never `[ -n "${arr[@]+x}" ]`, where an empty array
+       expands to zero words and leaves `[ -n ]`, which evaluates to true).
+     - Register three traps cleanly so `INT`/`TERM` exit with status 130/143,
+       run cleanup once, and never resume script execution across `dash`,
+       `busybox ash`, and `bash 3.2.57` (per POSIX, a signal sent only to the
+       shell process runs the trap once the current foreground command
+       completes, whereas a process-group signal interrupts both immediately):
+       ```sh
+       _emitsh_on_signal() {
+         _emitsh_sig=$1
+         _emitsh_cleanup
+         trap - "$_emitsh_sig" EXIT
+         kill -"$_emitsh_sig" "$$"
+       }
+       trap '_emitsh_cleanup' EXIT
+       trap '_emitsh_on_signal INT' INT
+       trap '_emitsh_on_signal TERM' TERM
+       ```
+     - Across all targets, `RegisterTempCleanup` reachable inside a subshell
+       boundary (`Capture`, `Subshell`, `Background`, `Pipe`, `ProcSubIn`,
+       `ProcSubOut`, directly or transitively via `CallFn`) fails Stage 3 with
+       `SubshellTempDir`, because subshells reset `EXIT` traps and drop parent
+       variable/array updates.
+     - Under `POSIX.1-2017`, `RegisterTempCleanup` inside a `While`/`Until`/`ForIn`
+       loop (directly or transitively via `CallFn`) or inside a `ShFn` called
+       more than once emits non-suppressible `RepeatedPosixTempDir` in Stage 3
+       advising caller-owned cleanup or targeting `Bash 3.2+` (no hidden array
+       emulation shims, `PR-6`).
+   - In **Sourceable Library Mode** (`CR-5`), any emitted `FnDef` (exported
+     `ShFn` or transitive helper) containing `RegisterTempCleanup` or raw
+     `Stmt.Trap` / `Stmt.ResetTrap` fails Stage 3 with `TrapConflict`, because
+     a sourced library must never install or overwrite its caller's traps
+     (`AR-8`, recorded in `docs/refusals.md`).
+   - Raw `Stmt.Trap` and `Stmt.ResetTrap` nodes (`FR-15`): multiple raw traps
+     on one signal, or raw traps or resets on `EXIT`/`INT`/`TERM` when
+     `RegisterTempCleanup` is active, emit `ErrorCode.TrapConflict` in Stage 3.
+
+### 7.3 Stage 3 Verification Checklist (`CR-3`, `CR-4`, `SR-3`, `SR-9`)
+
+Stage 3 walks the full linked & transformed AST and checks:
+
+1. **Duplicate `ShFn` names** (recorded by Stage 1, `CR-3.1`).
+2. **Dynamic heredoc delimiter collisions** across all literal and expanded
+   heredocs (`CR-3.2`).
+3. **Unreachable statements** after unconditional `Exit` or `Return` in the
+   same statement list (`CR-3.3`).
+4. **Misplaced control flow & FD bounds:** `Return` outside any `FnDef`;
+   `Break`/`Continue` outside any `While`/`Until`/`ForIn` or with `levels`
+   outside `1..loopDepth` (`CR-3.4`). `Subshell` and `Trap` boundaries reset
+   enclosing loop and function depth for this check. `Fd.Custom(num)` outside
+   `0..9` emits `InvalidRedirectFd`.
+5. **Recursive `POSIX.1-2017` functions with locals:** detects both direct
+   self-recursion and strongly connected mutual recursion cycles where any
+   POSIX function in the cycle declares `locals.nonEmpty` (`CR-3.5`).
+6. **Variable & post-hygiene collisions:** rejects duplicate or shadowed local
+   declarations of the same shell variable name within one script or function
+   (`DuplicateLocalVar`, `SR-2`), rejects `ExportVar` on a `Posix2017`
+   function-local `ScopeId` (`HygieneCollision`), and verifies no top-level or
+   foreign variable or function matches any synthesized `_${fnName}_${local}`
+   or internal `_emitsh_*` symbol (`CR-3.6`).
+7. **Defense-in-depth target, config & split-`local` audit:** in a `POSIX.1-2017`
+   unit (including active `CapEntry.startupCheck` trees when
+   `emitCapabilityGuard = true`), rejects any `Bash32`-only node (`AnsiC`,
+   `ArrayElem`, `ArrayLen`, `BashSource0`, `AllArray`, `HereString`, `ProcSubIn`,
+   `ProcSubOut`, `BashGlobMatch`, `BashRegexMatch`, `ArrayDecl`, `ArrayAppend`,
+   `ArraySet`, `ReadInto` with `nulDelimited = true`), any out-of-tier hoisted
+   `FnDef`, any undeclared capability, `ProtectiveOptions(pipefail = Some(true))`,
+   or repeated POSIX `RegisterTempCleanup` sites (`RepeatedPosixTempDir`)
+   (`PR-3`..`PR-6`). Exempts `RawSh` and `RawExpr` (`IR-3`). Also verifies zero
+   combined `local` + capture assignments exist (`CR-3.7`, `FR-22`).
+8. **Cross-scope `Var` / `ArrayVar` leakage (`SR-3`):** explicitly designated as
+   a Stage 3 static verification check (`REQUIREMENTS.md` Section 3), run on
+   pre-DCE statements so dead assignments cannot hide leaks. Verifies every
+   `VarRef(_, Some(owner))`, `Reassign`, `ReadInto`, and `Array*` references a
+   `ScopeId` in its active lexical scope chain (blocking leaks across scripts
+   or unrelated `ShFn`s).
+9. **Non-literal host integer exit/return codes (`SR-9`):** rejects `Exit(Left(n))`
+   or `Return(Left(n))` outside `0..255`.
+10. **Configurable audits (`CR-4`):**
+    - `TempDirWithoutCleanup` (fails by default if a raw `cmd("mktemp", ...)`
+      appears without an `EXIT` trap or `RegisterTempCleanup`; suppressible via
+      `AuditRule.TempDirWithoutCleanup` in `CompileConfig`).
+    - `UnusedPureVar` (checked pre-DCE; configurable error/off via
+      `failOnUnusedPureVars` in `CompileConfig`).
+11. **Subshell state-loss guards (`FR-28`, `FR-30`):** rejects `Pipeline.ReadInto`
+    anywhere inside `Pipeline.Pipe` (`ReadInPipeline`, because pipeline stages
+    run in subshells and discard the assignment in the current shell; redirect
+    `whileRead*` with `< file` or `< <(...)` instead), and rejects
+    `RegisterTempCleanup` reachable inside any subshell boundary
+    (`SubshellTempDir`, Section 7.2).
+
+### 7.4 Stage 4 Deterministic Rendering & `CompileConfig` (`CR-5`, `CR-6`)
+
+```scala
+final case class ProtectiveOptions(
+    errexit: Boolean = true,               // -e
+    nounset: Boolean = true,               // -u
+    pipefail: Option[Boolean] = None,      // None => true on Bash32+, false on Posix2017
+)
+
+final case class CompileConfig(
+    indentWidth: Int = 2,
+    emitPortabilityHeader: Boolean = true, // PR-2: `# emitsh: target=posix-2017` or `... caps=mktemp,timeout`
+    emitRawOptOutMarkers: Boolean = true,  // IR-3: `# emitsh:raw`
+    protectiveOptions: ProtectiveOptions = ProtectiveOptions(),
+    deadCodeElimination: Option[Boolean] = None, // None => true for Script, false for Library exports
+    emitCommandGuard: Boolean = false,     // CR-5: opt-in `command -v` exit 127 check
+    emitCapabilityGuard: Boolean = false,  // FR-29: opt-in startup capability probes
+    suppressedAudits: Set[AuditRule] = Set.empty, // CR-4: safety audits only, never CR-3 or PR-6
+    failOnUnusedPureVars: Boolean = false,
+)
+```
+
+Key Stage 4 rendering invariants (`CR-6`):
+- **Bare vs. Single-Quoted Literals:** Pure non-empty literals matching
+  `[A-Za-z0-9_./:@%+,=-]+` render bare, except shell reserved words and strings
+  containing `=` in command position, which render single-quoted (`export` and
+  `local` are emitted only from structured AST statements, because quoting `=`
+  does not stop assignment in `export 'a=b'`). Empty literals render as
+  `''`; all other pure literals render single-quoted with `'` escaped as `'\''`.
+- **Double-Quoted Words, `AnsiC`, Parameters & Expanded Heredocs:** Double
+  quotes escape only `\`, `$`, `` ` ``, and `"`. `WordPart.AnsiC` renders as
+  `$'...'` outside double quotes, closing and reopening adjacent `"..."`
+  segments (`"$a"$'\t'"$b"`, because Bash treats `$'...'` as literal inside
+  `"..."` and `<<EOF`); inside `<<EOF`, `AnsiC` decodes its escapes and
+  applies `<<EOF` escaping. Expanded heredocs (`<<EOF`) escape only `\`, `$`,
+  and `` ` `` (never `"`, because `\"` remains two literal characters inside an
+  unquoted POSIX heredoc). `VarRef` uses 1-character lookahead (`${v}_x` before
+  `[A-Za-z0-9_]`, else `$v`). `SpecialParam` renders `${n}` for `n >= 10` or
+  for `"0".."9"` before `[0-9]` (ShellCheck SC1037), and renders
+  single-character special symbols (`$#`, `$?`, `$$`, `$!`) bare (braces are
+  unnecessary because following characters cannot extend them).
+- **Assignment RHS Optimization:** Lone `VarRef`, `SpecialParam`, `Capture`, or
+  `Arith` omits redundant outer quotes (`baseDir=$(...)`).
+- **Zero-Arg `set -u` Safety:** `AllPositional` renders `${1+"$@"}` (`FR-2`);
+  `AllArray(a)` renders `${a[@]+"${a[@]}"}` (`FR-18`).
+- **Bash `[[ ... ]]` Quoting & Grouping (`FR-19`):** Glob RHS keeps globs
+  active (including POSIX `[[:...:]]` classes) while quoting other
+  metacharacters; regex `=~` accepts only a `ParamRef[Str]` and emits it
+  unquoted (`$re` or `${1}`, avoiding syntax errors from unquoted spaces in
+  inline regexes while keeping regex matching active). A `Cond` subtree
+  composed purely of `BashGlobMatch`/`BashRegexMatch` with `And`/`Or`/`Not`
+  renders as a single `[[ ... ]]` with explicit `( ... )` grouping for nested
+  `&&`/`||` and `!` for `Not` to preserve precedence; any `Cond` containing
+  `Succeeds` renders with external `&&`/`||`/`{ ...; }`.
+- **Precedence Grouping:** Right-hand compound `AndOr` operands and nested
+  `Cond` combinations (`And`/`Or`/`Not`) automatically wrap in `{ ...; }` to
+  preserve Scala grouping and forbid `! ! cmd` (`FR-7`, `FR-10`).
+- **Arithmetic, `case` Patterns & Trap Actions (`FR-3`, `FR-12`, `FR-15`):**
+  Nested `ArithExpr.BinOp` nodes are parenthesized inside `$((...))` to
+  preserve host Scala precedence. `CasePattern.Glob` keeps `*`, `?`, and
+  `[...]` active and single-quotes every other run (empty renders `''`);
+  `CasePattern.Literal` single-quotes the entire value. `Stmt.Trap` actions
+  render as one single-quoted string (`'` escaped as `'\''`) preserving
+  newlines.
+- **Heredoc Column-0 Flush:** Attached `HereDoc` bodies and closing delimiters
+  flush starting at column 0 immediately after the line that carries their
+  redirection: the simple command line, or the closing keyword (`fi`, `done`,
+  `esac`, `}`, `)`) for compound commands (`If`, `While`, `Until`, `ForIn`,
+  `Match`, `Group`, `Subshell`). Inside `$(...)`, the closing delimiter sits on
+  its own line followed by the closing `)` on the next line (`FR-5`, `FR-9`).
+- **Core Builtin Defaults (`SR-10`, `AR-7`):** `cd` renders `CDPATH= cd --`,
+  `dirname` and `basename` render with `--`, and output helpers lower to `printf`.
+- **Raw Opt-Out Rendering, Markers & Clean Eject (`IR-3`, `NFR-6`):**
+  `WordPart.RawExpr` renders unquoted and unescaped exactly as written (closing
+  and reopening adjacent `"..."` segments inside multi-part words); quoting and
+  splitting inside raw snippets are the author's responsibility. `# emitsh:raw`
+  renders on the comment line immediately preceding a raw statement or a
+  statement containing `RawExpr` (never mid-pipeline). Emitted files contain no
+  tool checksums, edit restrictions, or fragile layout dependencies.
+- **Empty Block Guard:** Empty `then`, `else`, `do`, `case`, or function bodies
+  emit `:` (`CR-6`).
+- **Portability Header, Pre-Flight Guards & Library Isolation (`PR-2`, `CR-5`,
+  `FR-29`):** When `emitPortabilityHeader = true`, units emit
+  `# emitsh: target=<headerId>` when `capIds` is empty and
+  `# emitsh: target=<headerId> caps=<id1>,<id2>` (sorted, comma-separated, no
+  spaces) when non-empty. `Library` units omit shebangs, top-level `set` flags,
+  and startup guards. In Standalone (`Script`) mode, `emitCommandGuard` probes
+  only static single-literal `Pipeline.Cmd` program names
+  (`Word(List(WordPart.Lit(name)))`), excluding target shell builtins, hoisted
+  `FnDef` names, and `CallExternFn` names (dynamic `Expr[Path]` commands remain
+  unchecked at startup, recorded in `docs/refusals.md`), and
+  `emitCapabilityGuard` runs each `CapEntry.startupCheck`, exiting `127` with a
+  stderr diagnostic on failure.
+
+---
+
+## 8. Testing & Verification Architecture (`VR-1`–`VR-7`)
+
+### 8.1 `emitsh-test` Public API
+
+- **`HostAssert` (`VR-2`, `VR-7`):** Subprocess-free Scala helpers (also used by
+  core `VR-2` unit suites covering all AST nodes, all four stages, error
+  accumulation, protective-option overrides, and Library vs. Standalone output):
+  - `assertCompiles(unit, config): String`
+  - `assertFailsWith(unit, expectedCodes: ErrorCode*)` and hint-substring
+    assertions (verifies error accumulation and actionable hints)
+  - `assertSnapshot(unit, expectedShell, config)` (deterministic output snapshots)
+  - `assertDeterministic(unit, config)` (compiles twice and checks byte equality)
+- **`ShRunner` (`VR-3`):**
+  - `runScript(script, shell, args, env, stdin, stubs): ExecResult`
+  - `runFn(fn, target, shell, args, env, stdin, stubs): ExecResult` compiles the
+    `ShFn` and its hoisted dependencies through all four pipeline stages
+    (including hygiene and verification) into a minimal harness script, prepends
+    a temporary directory of executable stub scripts to `PATH` (recording argv),
+    and returns `ExecResult(exitCode, stdout, stderr, stubInvocations)`.
+  - Documents and warns when stubbing BusyBox built-in applet names under
+    `busybox ash` (where applets bypass `PATH`).
+- **`DiffRunner` (`IR-4`):**
+  - Executes a legacy `.sh` file and an `emitsh`-compiled script in parallel
+    isolated temp directories under identical args, env vars, stdin, and stubs,
+    returning a structured `DiffReport` comparing exit codes, stdout, stderr,
+    and declared output paths (supporting both *Strict Equivalence* and
+    *Harden-on-Migrate* assertions).
+- **`Adversarial` fixtures (`VR-6`):** Shared execution corpus covering spaces,
+  single and double quotes, literal `$()` and backticks, `*` globs, leading
+  dashes (`-rf`), poisoned `CDPATH`, zero-argument `"$@"` and empty arrays
+  under `set -u`, custom/restricted `$TMPDIR` (`FR-28`), and NUL-delimited
+  streams on Bash tiers, replayed across the `VR-4` CI matrix.
+
+### 8.2 Negative Compile Test Strategy (`VR-1`)
+
+Two complementary test suites verify every `SR-*` and `PR-*` rule:
+1. **Inline `typeCheckErrors` suite** (fast, in-suite): verifies phantom type
+   mismatches (`SR-1`–`SR-2`, `SR-6`–`SR-8`, `SR-11`), macro rejections (`SR-5`,
+   `SR-9`, `AR-6`), omitted targets (`PR-1`), out-of-target constructs (`PR-3`),
+   richer library imports (`PR-4`), and missing capabilities (`PR-5`) - asserting
+   both compile failure and key substrings of the error message.
+2. **External-package `scalac` compilation tests:** small Scala snippets placed
+   in an unrelated package (`package externalcaller`) compiled with full
+   `scalac` via a separate test harness, confirming both post-typer `SR-3`
+   forward-reference rejections (which `typeCheckErrors` misses because it
+   stops after typechecking) and `private[emitsh]` visibility boundaries
+   (`SR-3` constructor
+   hiding, AST encapsulation, `AR-6` factory boundaries, Scala 3.3 `opaque`
+   token enforcement) cannot be bypassed from outside `emitsh`.
+
+### 8.3 Pinned Multi-Shell CI Matrix & `ShellCheck` (`VR-4`, `VR-5`)
+
+CI runs three pinned container/runner legs plus supplementary `shellcheck`:
+
+| Target Tier | Pinned CI Shells (Primary Oracle) | Secondary Hygiene |
+| :--- | :--- | :--- |
+| **`POSIX.1-2017`** | `ubuntu:24.04` (`dash 0.5.12-6`, rejects `pipefail`), `debian:13` (`dash 0.5.12-12`, rejects `$'...'`/`read -d`), `alpine:3.24` (`busybox 1.37.0 ash`), macOS runner (`bash 3.2.57 --posix`, compat check) | `shellcheck -s sh` (secondary only; v0.12.0 silently permits `pipefail`, `$'...'`, `-nt`/`-ot`/`-ef`, while still warning on `\<`/`\>`, `read -d`, `local`) |
+| **`Bash 3.2+`** | `bash:3.2` / macOS runner (`bash 3.2.57`, primary oracle rejecting Bash 4.0+), `bash:5.2` | `shellcheck -s bash` (catches SC2155, quoting regressions) |
+| **Scala LTS & Eject Gate** | Pinned **Scala 3.3 LTS** compile & test leg (`NFR-1`) plus `shfmt` post-processing parity check across `VR-4` shells (`NFR-6`) | - |
+
+---
+
+## 9. Staged Evolution (`v1.1` Tier 2 & Refusal Registry)
+
+- **Adding `Bash 4.4+` in v1.1:** `TargetId.Bash44` and `trait Bash44 extends Bash32`
+  already sit at the top of the lattice. Adding `FR-23`–`FR-27` (`AssocArrayVar`,
+  `mapfile -d ''`, `local -`, namerefs, `${v,,}`, `globstar`, optional
+  `BASH_VERSINFO` guard) requires only:
+  1. Adding `Target.Bash44` entrypoints and `(using Builder[Bash44, Capability])`
+     operations (no new `ShFn` variance machinery is needed because `Bash44 <: Bash32`).
+  2. Adding the new cases to internal `Ast.Stmt`/`Ast.WordPart` enums (the Scala
+     compiler exhaustively points to every `match` in Stages 1-4 that needs updating).
+  3. Adding the `bash:4.4` CI container leg (`VR-4`).
+- **Deliberate Refusal Registry (`NFR-5`):** Maintained at `docs/refusals.md`,
+  recording `POSIX.1-2024` (deferred), `getopts` (deferred),
+  `POSIX.1-2017 + local/pipefail` hybrid (refused), `Bash 4.3` floor (refused),
+  brace expansion `{a,b}` (refused), POSIX `mktempDir` inside loops or
+  multi-call `ShFn`s (refused, `PR-6`), `mktempDir` inside subshells (refused,
+  `SubshellTempDir`), `readLine` inside pipelines (refused, `ReadInPipeline`),
+  `RegisterTempCleanup` and raw traps in Library Mode (refused, `CR-5`/`AR-8`),
+  exporting `POSIX.1-2017` function locals (refused, `HygieneCollision`), and
+  unchecked static guarantees (`AR-2`/`AR-6`/`IR-2` declared stdout types, raw
+  `cmd(...)` bypassing capability gates, dynamic `Expr[Path]` programs skipped
+  by `emitCommandGuard`, sourced files, `unsafeRawSh`/`unsafeRawExpr`, `set -e`
+  conditional/subshell quirks, BusyBox applet shadowing).
+- **Onboarding & Governance Docs (`NFR-3`, `NFR-5`):** `docs/onboarding.md`
+  provides single-file `scala-cli` quickstarts with explicit target guidance
+  (`POSIX.1-2017` for shared libraries and minimal containers; `Bash 3.2+` for
+  cross-platform standalone scripts), and `docs/contributing.md` documents scope
+  boundaries, progressive tutorials for humans and coding agents, and
+  human-accountable review standards (`VISION.md`: "Candor and humility",
+  "Envisioned Future", and "Scope").
+
+---
+
+## 10. Requirement Traceability Matrix
+
+| Requirement Group | Architectural Owner | Primary Enforcement Layer |
+| :--- | :--- | :--- |
+| **`PR-1`–`PR-5`** (No default, headers, lattice, 1-way libs, caps) | `emitsh.target.*`, `Builder[+T, +C]`, `CapSpec`, Stage 4 | `scalac` subtyping + Stage 3 defense-in-depth + `VR-4` CI |
+| **`PR-6`** (No hidden runtime shims) | Compiler design & `docs/refusals.md` | `scalac` refusal + Stage 3 loop/multi-call POSIX `mktempDir` check (`RepeatedPosixTempDir`) |
+| **`SR-1`–`SR-4`, `SR-6`–`SR-8`, `SR-11`** (Types, variance, spreads) | `emitsh.types.*`, `SingleCmd`, `Pipeline`, `AndOr`, Stage 3 scope/local checks | `scalac` types + Stage 3 (`DuplicateLocalVar`, `CrossScopeVarLeak`) |
+| **`SR-5`, `SR-9`, `AR-6`** (Identifiers, literals, `typedLit`) | `emitsh.macros.*` (`opaque` tokens) + Stage 3 (`InvalidExitCode`, `HeredocCollision`) | `scalac` leaf validator macros + Stage 3 |
+| **`SR-10`, `FR-1`–`FR-16`, `FR-30`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + Stage 3 (`ReadInPipeline`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
+| **`FR-17`–`FR-22`** (Tier 1 Bash 3.2+) | `emitsh.bash32.*`, Stage 2 split-`local`, Stage 4 `Render` | `scalac` (`Builder[Bash32, Capability]`) + Stage 3 (`TargetBoundaryViolation`) + `VR-4` (`bash 3.2.57`) |
+| **`FR-23`–`FR-27`** (Tier 2 Bash 4.4+, staged v1.1) | Section 9 evolution path (`Target.Bash44` + AST enum cases) | Staged for v1.1 (`bash:4.4` CI leg) |
+| **`FR-28`–`FR-29`, `AR-8`** (`mktemp`, capabilities, traps) | `Caps.mktemp`, `CapEntry`, `RegisterTempCleanup`, Stage 2/4 | `scalac` (`Mktemp` cap) + Stage 2/3 + `VR-6` (`$TMPDIR`) |
+| **`AR-1`–`AR-5`, `AR-7`** (Templates, `ShFn`, hoist, hygiene, `Namespace`) | `Namespace`, `ShFn`, core builtins, Stage 1 `Link`, Stage 2 `Transform` | `scalac` + Stage 1/2/3 |
+| **`CR-1`–`CR-6`** (4-stage pipeline, errors, config, deterministic render) | `emitsh.compiler.*` (`Link`, `Transform`, `Verify`, `Render`) | Unit & determinism tests (`VR-2`) |
+| **`IR-1`–`IR-4`** (Library mode, `source`, `externShFn`, `unsafeRawSh`, diff) | `Library`, `Source`/`CallExternFn`/`RawSh`, `DiffRunner` | Benchmark 5 + `VR-2`/`VR-4` |
+| **`VR-1`–`VR-7`** (Negative compile, unit, shell, CI, adversarial, host) | `emitsh-test` (`HostAssert`, `ShRunner`, `Adversarial`, `ShellMatrix`) | `scalac` external tests + CI matrix (`VR-4`/`VR-5`/`VR-6`) |
+| **`NFR-1`–`NFR-6`** (Scala 3.3 LTS, zero deps, onboarding, candor, eject) | Zero-dep `emitsh-core`, `docs/`, `CompileConfig`, CI LTS & `shfmt` gate | Scala 3.3 LTS CI + `docs/` + `shfmt` parity check |
