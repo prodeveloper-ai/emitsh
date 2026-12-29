@@ -3,15 +3,16 @@ package emitsh.compiler
 import scala.annotation.tailrec
 import scala.collection.mutable
 import emitsh.ast.*
+import emitsh.target.TargetId
 
 /** Stage 2: rewrites what the target shell cannot take as it was written.
   *
   * A shell without `local` has one variable of a name for all functions, so each function gets names of its own: the variable
-  * `dir` of `git_root` becomes `_git_root_dir` (AR-4).
+  * `dir` of `git_root` becomes `_git_root_dir` (AR-4). A function that is written for Bash keeps its names, and declares each `local`.
   */
 private[compiler] object Transform:
   def apply(script: LinkedScript): Hygienic =
-    val functions = script.functions.inOrder.map(fn => HygienicFn(fn, new Prefixed(fn).statements(fn.body)))
+    val functions = script.functions.inOrder.map(fn => HygienicFn(fn, new Named(fn).statements(fn.body)))
     Hygienic(script.main, functions, tempDirs(script.main, functions))
 
   /** The temporary folders in the order in which the script makes them: where it calls a function, those of the function come. */
@@ -30,9 +31,14 @@ private[compiler] object Transform:
     made ::: dirs(functions.flatMap(f => bodyOnce(f.fn)), Nil)
 
   /** What the variable of a function is called in the shell. */
-  def nameOf(fn: FnDef, variable: String): String = s"_${fn.name}_$variable"
+  def nameOf(fn: FnDef, variable: String): String =
+    // A parameter that a function has moved to a variable is a number, which is no name.
+    if hasLocal(fn) && !variable.forall(_.isDigit) then variable else s"_${fn.name}_$variable"
 
-  private final class Prefixed(fn: FnDef) extends Rewrite:
+  /** Whether a variable of the function belongs to the running call alone. */
+  def hasLocal(fn: FnDef): Boolean = fn.targetId != TargetId.Posix2017
+
+  private final class Named(fn: FnDef) extends Rewrite:
     private val scopes = Tree.definitions(fn.body).map(_._2).toSet
 
     override protected def variable(name: String, scope: ScopeId): (String, ScopeId) =

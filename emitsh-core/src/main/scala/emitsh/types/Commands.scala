@@ -3,7 +3,9 @@ package emitsh.types
 import scala.annotation.{implicitNotFound, targetName}
 import emitsh.ast as Ast
 import emitsh.ast.{Fd, Redirect}
+import emitsh.dsl.Builder
 import emitsh.macros.{Checked, IdentMacro}
+import emitsh.target.{Bash32, Capability}
 
 /** Commands joined with `&&` and `||`. `A` is the type of what they print on standard output. */
 sealed trait AndOr[+A <: Str] extends NoText:
@@ -45,6 +47,19 @@ private object Redirects:
   val errToOut: Redirect  = Redirect.Dup(Fd.Stderr, Fd.Stdout)
   val closeOut: Redirect  = Redirect.Close(Fd.Stdout)
   val outToNull: Redirect = Redirect.ToFile(Fd.Stdout, Ast.Word.lit("/dev/null"), append = false)
+
+  // Each looks at its Builder, so that a null for one fails.
+  def text(value: Arg, b: Builder[Bash32, Capability]): Redirect =
+    val _ = b.targetId
+    Redirect.HereString(Fd.Stdin, wordOf(value))
+  def inProcess(commands: AndOr[?], b: Builder[Bash32, Capability]): Redirect =
+    val _ = b.targetId
+    HereDoc.checkCaptured(commands.ast)
+    Redirect.ProcSubIn(Fd.Stdin, commands.ast)
+  def outProcess(commands: AndOr[?], b: Builder[Bash32, Capability]): Redirect =
+    val _ = b.targetId
+    HereDoc.checkCaptured(commands.ast)
+    Redirect.ProcSubOut(Fd.Stdout, commands.ast)
 
   /** The command with one more redirection. Every redirection of a command is added here, after its `withEnv`. */
   def add(command: Ast.Pipeline & Ast.Redirectable, redirect: Redirect): Ast.Pipeline & Ast.Redirectable =
@@ -99,6 +114,21 @@ sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
   /** `<<EOF`: the text as standard input. */
   def hereDoc(text: HereDoc): SingleCmd[A] = same(text.on(Fd.Stdin))
 
+  /** `<<<text` of Bash: the text and a newline as standard input. */
+  def hereString(text: Arg)(using b: Builder[Bash32, Capability]): SingleCmd[A] = same(Redirects.text(text, b))
+
+  /** `< <(commands)` of Bash: what the commands print as standard input. The shell runs this command itself, and not in a copy as in a
+    * pipe, so `readLine` can take a line from there. See `emitsh.bash32.procSubIn` about a failure of the commands.
+    */
+  def stdinFromProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): SingleCmd[A] =
+    same(Redirects.inProcess(commands, b))
+
+  /** `> >(commands)` of Bash: what this prints goes to the commands. What they print comes out here, so it is any text. See
+    * `emitsh.bash32.procSubOut`.
+    */
+  def stdoutToProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): MergedCmd =
+    merged(Redirects.outProcess(commands, b))
+
 /** A command whose standard output went elsewhere. `2>&1` now follows it there, so it stays Silent. */
 final class SilencedCmd private[emitsh] (
     private[emitsh] val node: Ast.Pipeline & Ast.Redirectable
@@ -116,6 +146,11 @@ final class SilencedCmd private[emitsh] (
   def stdinFrom(path: Expr[Path]): SilencedCmd      = add(Redirects.in(path))
   def redirectFd(r: RedirectSpec): MergedCmd        = new MergedCmd(Redirects.add(node, r.node))
   def hereDoc(text: HereDoc): SilencedCmd           = add(text.on(Fd.Stdin))
+  def hereString(text: Arg)(using b: Builder[Bash32, Capability]): SilencedCmd = add(Redirects.text(text, b))
+  def stdinFromProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): SilencedCmd =
+    add(Redirects.inProcess(commands, b))
+  def stdoutToProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): MergedCmd =
+    new MergedCmd(Redirects.add(node, Redirects.outProcess(commands, b)))
 
 /** A command with something else sent to its standard output. Redirecting standard output afterwards
   * does not take that along, so it never becomes Silent again.
@@ -127,14 +162,19 @@ final class MergedCmd private[emitsh] (
 
   private def add(redirect: Redirect): MergedCmd = new MergedCmd(Redirects.add(node, redirect))
 
-  def redirectStdout(path: Expr[Path]): MergedCmd = add(Redirects.out(path, append = false))
-  def appendStdout(path: Expr[Path]): MergedCmd   = add(Redirects.out(path, append = true))
-  def stdoutToStderr: MergedCmd                   = add(Redirects.outToErr)
-  def closeStdout: MergedCmd                      = add(Redirects.closeOut)
-  def redirectStderr(path: Expr[Path]): MergedCmd = add(Redirects.err(path))
-  def stdinFrom(path: Expr[Path]): MergedCmd      = add(Redirects.in(path))
-  def redirectFd(r: RedirectSpec): MergedCmd      = add(r.node)
-  def hereDoc(text: HereDoc): MergedCmd           = add(text.on(Fd.Stdin))
+  def redirectStdout(path: Expr[Path]): MergedCmd                            = add(Redirects.out(path, append = false))
+  def appendStdout(path: Expr[Path]): MergedCmd                              = add(Redirects.out(path, append = true))
+  def stdoutToStderr: MergedCmd                                              = add(Redirects.outToErr)
+  def closeStdout: MergedCmd                                                 = add(Redirects.closeOut)
+  def redirectStderr(path: Expr[Path]): MergedCmd                            = add(Redirects.err(path))
+  def stdinFrom(path: Expr[Path]): MergedCmd                                 = add(Redirects.in(path))
+  def redirectFd(r: RedirectSpec): MergedCmd                                 = add(r.node)
+  def hereDoc(text: HereDoc): MergedCmd                                      = add(text.on(Fd.Stdin))
+  def hereString(text: Arg)(using b: Builder[Bash32, Capability]): MergedCmd = add(Redirects.text(text, b))
+  def stdinFromProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): MergedCmd =
+    add(Redirects.inProcess(commands, b))
+  def stdoutToProcess(commands: AndOr[?])(using b: Builder[Bash32, Capability]): MergedCmd =
+    add(Redirects.outProcess(commands, b))
 
 /** Any single command of which no more is known: a redirected one, a call of a function, or `read`. */
 private[emitsh] final class RedirectableCmd[+A <: Str](
@@ -201,13 +241,22 @@ private object CommandEnv:
       case read: Ast.Pipeline.ReadInto if !read.rawMode                                     => Set("IFS")
       case _: Ast.Pipeline.ReadInto | _: Ast.Pipeline.CallFn | _: Ast.Pipeline.CallExternFn => Set.empty
     if names.nonEmpty then
-      val (place, isHereDoc) = redirect match
+      val (place, isText) = redirect match
         case Redirect.HereDoc(_, _, _) => ("the here-document", true)
+        case Redirect.HereString(_, _) => ("the here-string", true)
         case _                         => ("a redirection", false)
+      redirect match
+        case Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _) if command.isInstanceOf[Ast.Pipeline.Cmd] =>
+          throw IllegalArgumentException(
+            s"this command sets ${names.toList.sorted.mkString(", ")} for itself and has a process substitution: in Bash 3.2 the commands " +
+              "in it would run with that as well. Put the command into a group with the redirection: " +
+              "group(procSubIn(...)) { run(...) }."
+          )
+        case _ => ()
       def reads(name: String): Unit =
-        if isHereDoc && names(name) then
+        if isText && names(name) then
           refuseRedirect(
-            s"the here-document of this command reads \"$name\", which the command sets for itself: Bash 3.2 puts the new value of " +
+            s"$place of this command reads \"$name\", which the command sets for itself: Bash 3.2 puts the new value of " +
               s"$name into the text, and the other shells the old one."
           )
       Ast.Tree.all(List(redirect)).foreach:

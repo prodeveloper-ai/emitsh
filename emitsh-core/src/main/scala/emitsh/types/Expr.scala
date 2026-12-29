@@ -4,7 +4,7 @@ import emitsh.ast as Ast
 import emitsh.ast.ParamOp
 import emitsh.dsl.Builder
 import emitsh.macros.IdentMacro
-import emitsh.target.{Capability, Posix2017, ShellTarget}
+import emitsh.target.{Bash32, Capability, Posix2017, ShellTarget}
 
 /** A value of the shell that is always one word. It is covariant: an `Expr[Path]` is an `Expr[Str]`. */
 sealed trait Expr[+A <: Str] extends NoText:
@@ -21,21 +21,24 @@ private[emitsh] final class WordExpr[+A <: Str](private[emitsh] val word: Ast.Wo
   */
 final class Capture[+A <: Str] private[emitsh] (
     private[emitsh] val commands: Ast.AndOr,
-    anyPipe: Boolean,
+    status: Ast.PipeStatus,
 ) extends NoText:
-  private[emitsh] def word: Ast.Word = Ast.Word(Ast.WordPart.Capture(commands, anyPipe))
+  private[emitsh] def word: Ast.Word = Ast.Word(Ast.WordPart.Capture(commands, status))
 
   /** The capture as a part of a word, an argument or another capture, where the shell may ignore that its commands
     * failed. The value is then empty, or what they printed before. This covers a pipe in the capture too, so it needs no
     * [[unsafeLastStatus]].
     */
-  def unsafeInline: Expr[A] = new WordExpr(unsafeLastStatus.word)
+  def unsafeInline: Expr[A] =
+    val asked = if status == Ast.PipeStatus.Every then Ast.PipeStatus.Unasked else status
+    new WordExpr(new Capture(commands, asked).word)
 
-  /** The capture of a pipe of which only the last command counts: `capture(a | b).unsafeLastStatus`. In a POSIX shell, and in Bash
-    * without `pipefail`, a pipe has the status of its last command, so if `a` fails the script goes on with what `b` printed, and an
-    * `orElse` does not run. Without this, such a pipe is refused.
+  /** The capture of a pipe of which only the last command counts: `capture(a | b).unsafeLastStatus`. If `a` fails, the
+    * script goes on with what `b` printed, and an `orElse` does not run. A POSIX shell has no other way, and such a pipe is refused there
+    * without this. In Bash the capture turns `pipefail` off for itself. It is also the way for a `b` that does not read to the end, such
+    * as `head`: `pipefail` would take the signal that ends `a` then for a failure.
     */
-  def unsafeLastStatus: Capture[A] = new Capture(commands, anyPipe = true)
+  def unsafeLastStatus: Capture[A] = new Capture(commands, Ast.PipeStatus.Last)
 
   /** What to do when the commands fail, as in `capture(...) orElse exit(1)` (SR-7). */
   infix def orElse[T <: ShellTarget, C <: Capability](using
@@ -47,7 +50,7 @@ object Capture:
   /** Never compiles: it only explains what is wrong where a capture stands for a value. */
   inline given inAWord: Conversion[Capture[Str], Expr[Nothing]] = scala.compiletime.error(
     "A capture cannot stand inside a word, an argument or another capture: the shell ignores a $(...) that fails there, also " +
-      "under set -e, and goes on with an empty text (SR-7). Give it to a variable first, and use the variable: " +
+      "under set -e, and goes on with an empty text. Give it to a variable first, and use the variable: " +
       "val x = define(\"x\", capture(...) orElse exit(1)). For a number, write " +
       "val n = define(\"n\", parseNum(capture(...)) orElse exit(1)). Where a failure may be ignored, write capture(...).unsafeInline."
   )
@@ -63,7 +66,7 @@ final class WithFallback[+A <: Str] private[emitsh] (
 object WithFallback:
   /** Never compiles: it only explains what is wrong where a capture with a fallback stands for a value. */
   inline given inAWord: Conversion[WithFallback[Str], Expr[Nothing]] = scala.compiletime.error(
-    "A capture with its fallback is no word: the shell runs a fallback only for the whole value of a variable (SR-7). Write " +
+    "A capture with its fallback is no word: the shell runs a fallback only for the whole value of a variable. Write " +
       "val x = define(\"x\", capture(...) orElse exit(1)), and use x here."
   )
 
@@ -77,6 +80,13 @@ sealed trait ParamRef[+A <: Str] extends Expr[A]:
   def name: String
   private[emitsh] def target: Ast.WordPart.VarRef | Ast.WordPart.SpecialParam
   private[emitsh] def expand[B <: Str](op: ParamOp): Expr[B] =
+    for
+      case Ast.WordPart.AnsiC(escaped) <- Ast.Tree.all(Ast.Tree.operand(op).toList) if Ast.AnsiC.decode(escaped).isEmpty
+    do
+      throw IllegalArgumentException(
+        s"the word in this expansion of \"$name\" holds $$'$escaped', with a byte that is no character of ASCII, and Bash does not know " +
+          "these quotes there. Give the text to a variable with define first, and use that."
+      )
     new WordExpr(Ast.Word(Ast.WordPart.ParamExpand(target, op)))
 
   /** `${name:+word}`: `word` if the parameter is set and not empty, and otherwise an empty text. */
@@ -194,8 +204,66 @@ final class EnvVar[A <: Str] private[emitsh] (
           "variable of another name."
       )
 
-/** An indexed array of Bash. It is no Expr: it is not one word. */
+/** An indexed array of Bash, which `emitsh.bash32.defineArray` makes. It is no Expr: it is not one word.
+  *
+  * Its operations are there only in a script or a function for `Target.Bash32`. An index is a number, never a text: Bash calculates
+  * with it, and would run the commands in a text such as `x[$(id)]`.
+  */
 final class ArrayVar[A <: Str] private[emitsh] (
     val name: String,
     private[emitsh] val ownerScopeId: Ast.ScopeId,
-) extends NoText
+) extends NoText:
+  /** `${name[index]}`: one element, counted from 0.
+    *
+    * With `set -u` the script ends if there is none at this index. An index below 0 ends it in Bash 3.2 and counts from the end in a newer
+    * one, so check a number that is calculated.
+    */
+  def apply(index: NumArg)(using b: Builder[Bash32, Capability]): Expr[A] =
+    val _ = b.targetId
+    new WordExpr(Ast.Word(Ast.WordPart.ArrayElem(name, ownerScopeId, at(index))))
+
+  /** `${#name[@]}`: how many elements there are. */
+  def length(using b: Builder[Bash32, Capability]): Expr[Num] =
+    val _ = b.targetId
+    new WordExpr(Ast.Word(Ast.WordPart.ArrayLen(name, ownerScopeId)))
+
+  /** All elements, each as one word, for the arguments of a command or the items of a loop: `cmd("rm", "--", files.all)`. An empty array
+    * gives no word at all.
+    */
+  def all(using b: Builder[Bash32, Capability]): Spread[A] =
+    val _ = b.targetId
+    new AllElements(Ast.ArgItem.AllArray(name, ownerScopeId))
+
+  /** `name+=(...)`: adds elements at the end. */
+  def append[V](items: V*)(using e: Elements[V, A], b: Builder[Bash32, Capability]): Unit =
+    b.emit(Ast.Stmt.ArrayAppend(name, ownerScopeId, ArrayVar.itemsOf(items)))
+
+  /** `name[index]=value`, written `files(0) = value`. An index after the end leaves a gap, which counts for nothing in [[length]] and
+    * [[all]].
+    */
+  def update[V](index: NumArg, value: V)(using w: WordOf[V, A], b: Builder[Bash32, Capability]): Unit =
+    b.emit(Ast.Stmt.ArraySet(name, ownerScopeId, at(index), w.wordOf(value)))
+
+  private def at(index: NumArg): Ast.ArithExpr = index match
+    case n: Int if n < 0 =>
+      throw IllegalArgumentException(
+        s"\"$name\" has no element $n for every Bash: 3.2 ends the script there, and a newer one counts from the end. Write " +
+          s"$name($name.length - ${-n.toLong}) for the element from the end."
+      )
+    case _ => arithmeticOf(index)
+
+private[emitsh] object ArrayVar:
+  def itemsOf[V, A <: Str](items: Seq[V])(using e: Elements[V, A]): List[Ast.ArgItem] =
+    val made = items.map(e.itemOf).toList
+    Ast.Tree.all(made).foreach:
+      case Ast.WordPart.Lit(text)      => checkControl(text)
+      case Ast.WordPart.AnsiC(escaped) => Ast.AnsiC.decode(escaped).foreach(checkControl)
+      case _                           => ()
+    made
+
+  private def checkControl(text: String): Unit =
+    for code <- text.find(c => c == '\u0001' || c == '\u007f').map(_.toInt) do
+      throw IllegalArgumentException(
+        f"an element of this array holds the character U+$code%04X, which Bash 3.2 writes twice there. Give the text to a variable " +
+          "with define first, and use that."
+      )

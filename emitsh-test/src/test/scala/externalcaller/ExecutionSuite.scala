@@ -187,7 +187,7 @@ object ExecutionScripts:
 
   /** Builtins that dash, BusyBox or `bash --posix` run without giving a variable its old value back. */
   val withoutLeaving: List[String] =
-    List(":", "eval", ".", "source", "export", "readonly", "set", "shift", "times", "trap", "unset", "local", "break",
+    List(":", "eval", ".", "source", "export", "readonly", "set", "shift", "times", "trap", "unset", "break",
       "continue")
 
   def builtinEnvironment = Target.Posix2017.script:

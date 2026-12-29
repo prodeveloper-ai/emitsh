@@ -21,8 +21,10 @@ class CompileSuite extends AnyFunSuite:
     TempDir("emitsh-golden") { dir =>
       // `commands` has what ShellCheck suspects, on purpose: a redirection order, a program called `if`, a
       // printf without values. And it advises against `read` without -r, which readLineRaw is for. ExecutionSuite and ShRunnerSuite run these forms.
-      // It does not look into the text of a trap for the first value of a variable.
-      val scripts = Goldens.all.filterNot(g => Set("commands", "reading with backslashes", "traps")(g.name))
+      // It does not look into the text of a trap for the first value of a variable. It advises to write an element in a sum without ${},
+      // where Bash takes one that is not there for 0, also under set -u.
+      val scripts =
+        Goldens.all.filterNot(g => Set("commands", "reading with backslashes", "traps", "sums of elements")(g.name))
       for (dialect, chosen) <- scripts.groupBy(g => if g.shell.contains("target=bash") then "bash" else "sh") do
         val files = chosen.map(g => Files.write(dir.resolve(s"${g.name}.sh"), g.shell.getBytes("UTF-8")))
         val found = ShellCheck.check(dialect, files*).get
@@ -63,6 +65,12 @@ class CompileSuite extends AnyFunSuite:
     refused(str"a\u0000${argCount}")
     refused(printf("\u0000"))
     refused(Target.Posix2017.script(define("x", "\u0000")))
+
+  /** A variable of some script, outside of it. */
+  private def variable[A](make: Builder[Posix2017, Capability] ?=> A): A =
+    var made: Option[A] = None
+    val _ = Target.Posix2017.script { made = Some(make) }
+    made.get
 
   private def refusal(code: => Any): String = intercept[RuntimeException](code).getMessage
 
@@ -123,7 +131,7 @@ class CompileSuite extends AnyFunSuite:
   test("FR-6: a variable for a command that depends on an earlier one is refused, as shells read it differently"):
     val home = envVar[Path]("HOME")
     // The value of the script's own N, which a command can get another value for as well.
-    val n    = emitsh.Fixtures.numberVar
+    val n    = variable(define("number", 1))
     val base = cmd("tool").withEnv("HOME", "/tmp/fake").withEnv("number", 2)
     for value <- List[Arg](home, str"$home/.config", n + 1, 2 * (3 - n)) do
       val said = refusal(base.withEnv("CFG", value))
@@ -179,7 +187,7 @@ class CompileSuite extends AnyFunSuite:
     script(_ => emitsh.run(cmd("cat").hereDoc(doc(inside)).redirectStdout(path("/") / inside)))
 
   test("a here-document of readLine that depends on IFS is refused, as Bash 3.2 has it empty there"):
-    val line = emitsh.Fixtures.textVar
+    val line = variable(define("text", ""))
     val all  = capture(cmd("a", allArgs)).unsafeInline
     assert(refusal(readLine(line).hereDoc(hereDocExpanded("EOF", envVar[Str]("IFS")))).contains("reads \"IFS\""))
     readLineRaw(line).hereDoc(hereDocExpanded("EOF", envVar[Str]("IFS")))

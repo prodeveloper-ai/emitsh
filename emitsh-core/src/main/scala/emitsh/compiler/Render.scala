@@ -10,17 +10,23 @@ import emitsh.types.Pattern
 /** Stage 4: writes a script as shell text. It decides nothing: every construct has one form. */
 private[emitsh] object Render:
   private[compiler] def apply(unit: LinkedScript, code: Hygienic, config: CompileConfig): String =
-    val folders   = code.tempDirs.zipWithIndex.map((dir, i) => dir.name -> Startup.folder(i + 1)).toMap
-    val marksEnd  = !unit.isLibrary && Startup.marksEnd(code, config)
-    val renderer  = new Render(config.indentWidth, folders, marksEnd)
+    val folders =
+      if Startup.hasArrays(unit.targetId) then Map.empty
+      else code.tempDirs.zipWithIndex.map((dir, i) => dir.name -> Startup.folder(i + 1)).toMap
+    val marksEnd = !unit.isLibrary && Startup.marksEnd(code, config)
+    // The caller of a library can have set pipefail.
+    val pipefail = Startup.hasArrays(unit.targetId) &&
+      (unit.isLibrary || config.protectiveOptions.hasPipefail(unit.targetId))
+    val renderer  = new Render(config.indentWidth, folders, marksEnd, pipefail)
     val shebang   = Option.when(!unit.isLibrary)(unit.targetId.shebang)
     val options   = if unit.isLibrary then None else shellOptions(unit, config)
     val header    = shebang.toList ++ portability(unit, config) ++ options
     val byTraps   = calledByTraps(unit, code)
-    val functions = code.functions.map(f => renderer.function(f.fn.name, f.body, byTraps(f.fn.name)))
+    val functions = code.functions.map(f => renderer.function(f, byTraps(f.fn.name)))
     val programs  = if unit.isLibrary then Nil else Startup.commandGuard(code, config)
     val startup   =
-      if unit.isLibrary then Nil else List(Startup.capabilityGuard(unit, code, config), Startup.cleanup(code, config))
+      if unit.isLibrary then Nil
+      else List(Startup.capabilityGuard(unit, code, config), Startup.cleanup(unit.targetId, code, config))
     val main = renderer.script(code.main, config.protectiveOptions.errexit)
     (header :: programs :: functions ::: startup ::: List(main)).filter(_.nonEmpty).map(_.map(_ +
       "\n").mkString).mkString("\n")
@@ -66,9 +72,9 @@ private[emitsh] object Render:
   def commandText(commands: Pipeline): String = new Render(0).pipeline(commands)
 
   /** With these, the script would keep the variable of `NAME=value command` in dash, BusyBox or `bash --posix`:
-    * POSIX has it so for its special builtins, BusyBox adds `source`, and dash and BusyBox add `local`.
+    * POSIX has it so for its special builtins, and BusyBox adds `source`.
     */
-  private val KeepsEnv = IdentMacro.SpecialBuiltins ++ Set(OwnCommand.Nothing.text, ".", "source", "local")
+  private val KeepsEnv = IdentMacro.SpecialBuiltins ++ Set(OwnCommand.Nothing.text, ".", "source")
 
   /** The part of a list that stands first, and the others with the operator before each. A loop, because a list
     * that a program made can have thousands of commands.
@@ -90,17 +96,31 @@ private[emitsh] object Render:
   * @param errexit whether the script has `set -e`
   * @param inTrap whether a trap can be running. `exit` and, in Bash 5.2, `return` without a status then give the one from before the
   *   trap, which is 0 more often than not
+  * @param isLocal whether a variable that is defined here belongs to the running call of a function of Bash
   */
-private final case class Place(leave: Option[OwnCommand], isLast: Boolean, errexit: Boolean, inTrap: Boolean = false):
+private final case class Place(
+    leave: Option[OwnCommand],
+    isLast: Boolean,
+    errexit: Boolean,
+    inTrap: Boolean = false,
+    isLocal: Boolean = false,
+):
   def before: Place                = copy(isLast = false)
   def guard: String                = leave.filterNot(_ => isLast).fold("")(command => s" || ${leaving(command)}")
   def leaving(command: OwnCommand) = if inTrap then s"${command.text} \"$$?\"" else command.text
   def subshell: Place              = if leave.isEmpty then this else copy(leave = Some(OwnCommand.Exit), isLast = true)
 
 /** @param folders the variable that remembers the temporary folder, for each that the script makes, by the name that the script has
+  *   on a target without arrays
   * @param marksEnd whether `exit` goes through [[Startup.Exit]] where the status can be 0
+  * @param pipefail whether the shell can have `pipefail` on
   */
-private final class Render(indentWidth: Int, folders: Map[String, String] = Map.empty, marksEnd: Boolean = false):
+private final class Render(
+    indentWidth: Int,
+    folders: Map[String, String] = Map.empty,
+    marksEnd: Boolean = false,
+    pipefail: Boolean = false,
+):
   import Render.*
 
   /** The here-documents of the line that is being written. They follow it, in the order of their `<<`. */
@@ -117,8 +137,12 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case Stmt.If(branches, orElse, Nil) => branches.forall((_, body) => leaves(body)) && leaves(orElse)
     case _                              => false
 
-  def function(name: String, body: List[Stmt], inTrap: Boolean): List[String] =
-    s"$name() {" :: block(body, Place(Some(OwnCommand.Return), isLast = true, errexit = false, inTrap)) ::: List("}")
+  def function(function: HygienicFn, inTrap: Boolean): List[String] =
+    val place = Place(Some(OwnCommand.Return), isLast = true, errexit = false, inTrap, Transform.hasLocal(function.fn))
+    // A `local` right before such a loop would set `$?` to 0.
+    val early = if place.isLocal then UnusedVars.loopsWithStatus(function.body) else Nil
+    s"${function.fn.name}() {" :: early.flatMap(local(_, place)).map(indent) ::: block(function.body, place) :::
+      List("}")
 
   def commands(list: AndOr): String = line(andOr(list))
 
@@ -145,8 +169,11 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     (written, docs)
 
   private def statement(stmt: Stmt, at: Place): List[String] = stmt match
-    case Stmt.Assign(name, _, value, _)         => assign(name, value, at)
+    case Stmt.Assign(name, _, value, _)         => local(name, at) ::: assign(name, value, at)
     case Stmt.Reassign(name, _, value)          => assign(name, value, at)
+    case Stmt.ArrayDecl(name, _, items, _)      => local(name, at, "-a ") ::: List(line(array(name, "=", items, at)))
+    case Stmt.ArrayAppend(name, _, items)       => List(line(array(name, "+=", items, at)))
+    case Stmt.ArraySet(name, _, index, value)   => List(line(element(name, index, value, at)))
     case Stmt.If(branches, elseBody, redirects) =>
       val conditions = branches.zipWithIndex.flatMap: (branch, i) =>
         line(s"${if i == 0 then "if" else "elif"} ${cond(branch._1)}; then") :: block(branch._2, at)
@@ -157,7 +184,9 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case Stmt.Until(condition, body, redirects) =>
       line(s"until ${cond(condition)}; do") :: block(body, at.before) ::: List(closing("done", redirects, at))
     case Stmt.ForIn(name, _, items, body, redirects, _) =>
-      line(s"for $name in${items.map(i => s" ${item(i)}").mkString}; do") :: block(body, at.before) :::
+      (if UnusedVars.usesStatus(stmt) then Nil else local(name, at)) :::
+        line(s"for $name in${items.map(i => s" ${item(i)}").mkString}; do") ::
+        block(body, at.before) :::
         List(closing("done", redirects, at))
     case Stmt.Match(value, branches, redirects) =>
       val arms = branches.flatMap((patterns, body) => arm(patterns.map(pattern).mkString("", "|", ")"), body, None, at))
@@ -171,13 +200,14 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
         List(s"(${OwnCommand.Exit.text} \"$$?\") || ${at.leaving(OwnCommand.Exit)}")
       else Nil
       "(" :: block(body, at.subshell) ::: end :: check
-    case Stmt.Background(commands, pid, _) => List(line(s"${andOr(commands)} &"), s"$pid=$$!")
+    case Stmt.Background(commands, pid, _) => local(pid, at) ::: List(line(s"${andOr(commands)} &"), s"$pid=$$!")
     // The status of `wait` with several jobs is that of the last one.
     case Stmt.Wait(pids) =>
       pids.zipWithIndex.map((pid, i) =>
         line(s"${OwnCommand.Wait.text} ${argument(pid)}${(if i < pids.size - 1 then at.before else at).guard}")
       )
-    case Stmt.TempDir(prefix, name, _) =>
+    case Stmt.TempDir(prefix, name, _) if folders.isEmpty => local(name, at) ::: tempDirInArray(prefix, name, at)
+    case Stmt.TempDir(prefix, name, _)                    =>
       val folder = folders(name)
       val pad    = " " * indentWidth
       val leave  = at.leave.getOrElse(OwnCommand.Exit).text
@@ -189,13 +219,7 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
         s"$pad/${Startup.made(prefix)}) ;;",
         // TMPDIR can be relative, and the script can go elsewhere before it ends.
         s"$pad${Startup.made(prefix)}) $folder=$$PWD/$$$folder ;;",
-        s"$pad*)",
-        s"$pad${pad}printf '%s\\n' 'mktemp has made no folder $prefix.XXXXXX' >&2",
-        s"$pad$pad$leave 1",
-        s"$pad$pad;;",
-        "esac",
-        s"$name=$$$folder",
-      )
+      ) ::: noFolder(prefix, leave) ::: List("esac", s"$name=$$$folder")
     case Stmt.Trap(action, signals) =>
       // The commands of a trap are a text, which the shell reads when it runs them. In it `set -e` works as in the script, also where the
       // signal comes in the middle of a condition.
@@ -209,14 +233,52 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case Stmt.ResetTrap(signals) => List(own(OwnCommand.Trap, "-" :: signals.map(_.toString)*))
     case single: OneLine         => List(line(oneLine(single, at)))
 
+  /** The same with arrays, where one list remembers every folder, so that the line can run again. */
+  private def tempDirInArray(prefix: String, name: String, at: Place): List[String] =
+    val pad   = " " * indentWidth
+    val leave = at.leave.getOrElse(OwnCommand.Exit).text
+    val last  = s"${Startup.Folders}[$${#${Startup.Folders}[@]} - 1]"
+    List(
+      s"${Startup.Folders}+=(\"$$(${OwnCommand.Mktemp.text} -d \"$${TMPDIR:-/tmp}/$prefix.XXXXXX\")\") || $leave 1",
+      s"$name=$${$last}",
+      s"case $$$name in",
+      s"$pad/${Startup.made(prefix)}) ;;",
+      s"$pad${Startup.made(prefix)})",
+      s"$pad$pad$name=$$PWD/$$$name",
+      s"$pad$pad$last=$$$name",
+      s"$pad$pad;;",
+    ) ::: noFolder(prefix, leave) ::: List("esac")
+
+  /** The branch for an answer of `mktemp` that the cleanup would not remove. */
+  private def noFolder(prefix: String, leave: String): List[String] =
+    val pad = " " * indentWidth
+    List(
+      s"$pad*)",
+      s"$pad${pad}printf '%s\\n' 'mktemp has made no folder $prefix.XXXXXX' >&2",
+      s"$pad$pad$leave 1",
+      s"$pad$pad;;",
+    )
+
+  /** A line of its own, because `local x=$(...)` has the status of `local`, and a capture that fails would go unnoticed. */
+  private def local(name: String, at: Place, option: String = ""): List[String] =
+    if at.isLocal then List(s"${OwnCommand.Local.text} $option$name") else Nil
+
+  private def array(name: String, operator: String, items: List[ArgItem], at: Place): String =
+    s"$name$operator(${items.map(item).mkString(" ")})" + captureGuard(items, at)
+
+  private def element(name: String, index: ArithExpr, value: Word, at: Place): String =
+    assignment(s"$name[${arithmetic(index)}]", value) + captureGuard(List(index, value), at)
+
   /** The statements that are one line, whatever is in them. */
   private type OneLine = Stmt.Run | Stmt.SaveLastStatus | Stmt.ExportVar | Stmt.UnsetEnv | Stmt.Shift |
     Stmt.SetPositional | Stmt.ExecRedirects | Stmt.Break | Stmt.Continue | Stmt.Exit | Stmt.Return
 
   private def oneLine(stmt: OneLine, at: Place): String = stmt match
-    case Stmt.Run(commands)              => andOr(commands) + (if surelySucceeds(commands) then "" else at.guard)
-    case Stmt.SaveLastStatus(name, _, _) => s"$name=$$?"
-    case Stmt.ExportVar(name, _)         => own(OwnCommand.Export, name)
+    case Stmt.Run(commands) => andOr(commands) + (if surelySucceeds(commands) then "" else at.guard)
+    // `local name` on a line of its own would set $? to 0, and $? cannot fail.
+    case Stmt.SaveLastStatus(name, _, isDecl) =>
+      s"${if isDecl && at.isLocal then s"${OwnCommand.Local.text} " else ""}$name=$$?"
+    case Stmt.ExportVar(name, _) => own(OwnCommand.Export, name)
     // Without -v a shell may remove a function of this name.
     case Stmt.UnsetEnv(name)           => own(OwnCommand.Unset, "-v", name)
     case Stmt.Shift(count)             => own(OwnCommand.Shift, count.map(argument).toList*) + at.guard
@@ -257,19 +319,22 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
 
   /** The text of a statement that is one simple command, so that it can follow `||` without braces. */
   private def simple(stmt: Stmt, at: Place): Option[() => String] = stmt match
-    case Stmt.Run(commands) if !commands.isInstanceOf[AndOr.Single] => None
-    case single: OneLine                                            => Some(() => oneLine(single, at))
-    case Stmt.Assign(name, _, AssignRhs.WordRhs(word, Nil), _)      =>
-      Some(() => assignment(name, word) + captureGuard(word, at))
+    case Stmt.Run(commands) if !commands.isInstanceOf[AndOr.Single]           => None
+    case single: OneLine                                                      => Some(() => oneLine(single, at))
+    case Stmt.Assign(name, _, AssignRhs.WordRhs(word, Nil), _) if !at.isLocal =>
+      Some(() => assignment(name, word) + captureGuard(List(word), at))
     case Stmt.Reassign(name, _, AssignRhs.WordRhs(word, Nil)) =>
-      Some(() => assignment(name, word) + captureGuard(word, at))
-    case _ => None
+      Some(() => assignment(name, word) + captureGuard(List(word), at))
+    case Stmt.ArrayDecl(name, _, items, _) if !at.isLocal => Some(() => array(name, "=", items, at))
+    case Stmt.ArrayAppend(name, _, items)                 => Some(() => array(name, "+=", items, at))
+    case Stmt.ArraySet(name, _, index, value)             => Some(() => element(name, index, value, at))
+    case _                                                => None
 
   /** An assignment has the status of the last capture in it. */
-  private def captureGuard(value: Word, at: Place): String = if hasCapture(value) then at.guard else ""
+  private def captureGuard(values: List[Node], at: Place): String = if hasCapture(values) then at.guard else ""
 
-  private def hasCapture(value: Word): Boolean =
-    Tree.all(List(value)).exists { case WordPart.Capture(_, _) => true; case _ => false }
+  private def hasCapture(values: List[Node]): Boolean =
+    Tree.all(values).exists { case WordPart.Capture(_, _) => true; case _ => false }
 
   private def assign(name: String, value: AssignRhs, at: Place): List[String] = value match
     case AssignRhs.WordRhs(word, orElse)                => fallback(name, word, orElse, at)
@@ -278,7 +343,7 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
 
   /** A capture that fails must not leave what it printed: `12` before an error is no answer. */
   private def read(name: String, source: Word): String = line:
-    assignment(name, source) + (if hasCapture(source) then s" || $name=''" else "")
+    assignment(name, source) + (if hasCapture(List(source)) then s" || $name=''" else "")
 
   /** Drops the longest run of blanks at the start, and then at the end. */
   private def trimmed(name: String, trim: Boolean): List[String] =
@@ -298,7 +363,7 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     */
   private def fallback(name: String, word: Word, stmts: List[Stmt], at: Place): List[String] =
     stmts.map(simple(_, at)) match
-      case Nil                => List(line(assignment(name, word) + captureGuard(word, at)))
+      case Nil                => List(line(assignment(name, word) + captureGuard(List(word), at)))
       case List(Some(single)) => List(line(s"${assignment(name, word)} || ${single()}"))
       case _                  => line(s"${assignment(name, word)} || {") :: block(stmts, at) ::: List("}")
 
@@ -330,6 +395,7 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
 
   /** `&&` and `||` between tests are the same as between commands. A `!` belongs to one command or pipe. */
   private def cond(condition: Cond): String = condition match
+    case test if isBashTest(test)     => s"[[ ${bashTest(test)} ]]"
     case Cond.And(left, right)        => s"${cond(left)} && ${grouped(right)}"
     case Cond.Or(left, right)         => s"${cond(left)} || ${grouped(right)}"
     case Cond.Not(inner: Cond.Not)    => s"! { ${cond(inner)}; }"
@@ -340,8 +406,43 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case Cond.StrCmp(left, eq, right) =>
       s"${OwnCommand.Test.text} ${argument(left)} ${if eq then "=" else "!="} ${argument(right)} ]"
     case Cond.NumCmp(left, op, right) => s"${OwnCommand.Test.text} ${argument(left)} ${op.flag} ${argument(right)} ]"
+    // Always inside [[ ]], above.
+    case Cond.BashGlobMatch(_, _) | Cond.BashRegexMatch(_, _) => bashTest(condition)
+
+  /** Whether all of it can stand in one `[[ ]]`. */
+  private def isBashTest(condition: Cond): Boolean = condition match
+    case Cond.BashGlobMatch(_, _) | Cond.BashRegexMatch(_, _) => true
+    case Cond.And(left, right)                                => isBashTest(left) && isBashTest(right)
+    case Cond.Or(left, right)                                 => isBashTest(left) && isBashTest(right)
+    case Cond.Not(inner)                                      => isBashTest(inner)
+    case _                                                    => false
+
+  /** What stands between `[[` and `]]`, where `&&` binds tighter than `||`. */
+  private def bashTest(condition: Cond): String = condition match
+    case Cond.And(left, right)                        => s"${bashOperand(left)} && ${bashOperand(right)}"
+    case Cond.Or(left, right)                         => s"${bashOperand(left)} || ${bashOperand(right)}"
+    case Cond.Not(Cond.BashGlobMatch(value, pattern)) => bashMatch(value, "!=", pattern)
+    case Cond.Not(regex: Cond.BashRegexMatch)         => s"! ${bashTest(regex)}"
+    case Cond.Not(inner)                              => s"! ( ${bashTest(inner)} )"
+    case Cond.BashGlobMatch(value, pattern)           => bashMatch(value, "==", pattern)
+    case Cond.BashRegexMatch(value, regex)            => s"${bashValue(value)} =~ ${expansion(regex, None)}"
+    case other                                        => cond(other)
+
+  private def bashOperand(condition: Cond): String = condition match
+    case Cond.And(_, _) | Cond.Or(_, _) => s"( ${bashTest(condition)} )"
+    case single                         => bashTest(single)
+
+  private def bashMatch(value: Word, operator: String, wanted: CasePattern): String =
+    s"${bashValue(value)} $operator ${pattern(wanted)}"
+
+  /** Bash splits no value in `[[ ]]`, so a single one needs no quotes there. A text such as `-f` would be an operator without them. */
+  private def bashValue(word: Word): String = word.normal match
+    case List(WordPart.Lit(text)) if text.startsWith("-") || text.contains('=') => singleQuoted(text)
+    case List(part) if !part.isInstanceOf[WordPart.Lit]                         => expansion(part, None)
+    case _                                                                      => argument(word)
 
   private def grouped(condition: Cond): String = condition match
+    case test if isBashTest(test)                        => cond(test)
     case Cond.And(_, _) | Cond.Or(_, _)                  => s"{ ${cond(condition)}; }"
     case Cond.Succeeds(AndOr.And(_, _) | AndOr.Or(_, _)) => s"{ ${cond(condition)}; }"
     case single                                          => cond(single)
@@ -378,6 +479,8 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
   private def item(arg: ArgItem): String = arg match
     case ArgItem.Single(word)  => argument(word)
     case ArgItem.AllPositional => "\"$@\""
+    // Up to 4.3 Bash takes an empty array for a variable that is not set, which `set -u` does not allow.
+    case ArgItem.AllArray(name, _) => s"$${$name[@]+\"$${$name[@]}\"}"
 
   private def redirect(r: Redirect): String = r match
     case Redirect.ToFile(fd, path, append) =>
@@ -389,6 +492,20 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case Redirect.HereDoc(fd, delimiter, body) =>
       hereDocs += s"${hereDocText(body)}$delimiter\n"
       s"${number(fd, Fd.Stdin)}<<${if body.isLeft then s"'$delimiter'" else delimiter}"
+
+    case Redirect.HereString(fd, word)     => s"${number(fd, Fd.Stdin)}<<<${argument(word)}"
+    case Redirect.ProcSubIn(fd, commands)  => s"${number(fd, Fd.Stdin)}< <(${inside(commands)})"
+    case Redirect.ProcSubOut(fd, commands) => s"${number(fd, Fd.Stdout)}> >(${inside(commands)})"
+
+  /** Whether these commands are more than one in a pipe, or a function, which can have one. */
+  private def hasPipe(commands: AndOr): Boolean = Tree.all(List(commands)).exists:
+    case Pipeline.Pipe(_, _) | Pipeline.CallFn(_, _, _) => true
+    case _                                              => false
+
+  /** Commands between parentheses. A here-document ends with a line of its own, so the closing one goes to the next line. */
+  private def inside(commands: AndOr): String =
+    val (text, docs) = withHereDocs(andOr(commands))
+    if docs.isEmpty then text else s"$text\n$docs"
 
   private def default(isInput: Boolean): Fd = if isInput then Fd.Stdin else Fd.Stdout
 
@@ -412,7 +529,23 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     case WordPart.Lit(start) :: rest if Inert.matches(start) => start + doubleQuoted(rest)
     case parts                                               => doubleQuoted(parts)
 
-  private def doubleQuoted(parts: List[WordPart]): String = expansions(parts, "\\$`\"").mkString("\"", "", "\"")
+  /** Between double quotes `$'...'` is no more than its characters, so it stands outside of them: `"$a"$'\t'"$b"`. */
+  private def doubleQuoted(parts: List[WordPart]): String =
+    @tailrec
+    def segments(left: List[WordPart], done: String): String = left match
+      case Nil                           => done
+      case (ansi: WordPart.AnsiC) :: end => segments(end, done + expansion(ansi, None))
+      case _                             =>
+        val (inside, rest) = left.span(!_.isInstanceOf[WordPart.AnsiC])
+        segments(rest, done + expansions(inside, "\\$`\"").mkString("\"", "", "\""))
+    segments(parts, "")
+
+  /** The parts for a place where `$'...'` does not work either way, with the text that it means. */
+  private def decoded(word: Word): List[WordPart] =
+    Word(word.parts.map {
+      case ansi @ WordPart.AnsiC(escaped) => AnsiC.decode(escaped).fold(ansi)(WordPart.Lit(_))
+      case part                           => part
+    }).normal
 
   /** The parts with a backslash before each of the `special` characters in the texts. */
   private def expansions(parts: List[WordPart], special: String): List[String] =
@@ -426,11 +559,11 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
 
   /** A double quote means itself in a here-document, and a backslash before it would stay. */
   def hereDocText(body: Either[String, Word]): String =
-    val text    = body.fold(identity, word => expansions(word.normal, "\\$`").mkString)
+    val text    = body.fold(identity, word => expansions(decoded(word), "\\$`").mkString)
     val isEnded = body match
       case Left(plain) => plain.isEmpty || plain.endsWith("\n")
       case Right(word) =>
-        word.normal.lastOption match
+        decoded(word).lastOption match
           case Some(WordPart.Lit(last)) => last.endsWith("\n")
           case Some(_)                  => false
           case None                     => true
@@ -447,11 +580,14 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
         case WordPart.VarRef(name, _)       => name
         case WordPart.SpecialParam(name, _) => name
       s"$${${parameter(name, op)}}"
-    // A here-document ends with a line of its own, so the parenthesis goes to the next one.
-    case WordPart.Capture(commands, _) =>
-      val (text, docs) = withHereDocs(andOr(commands))
-      if docs.isEmpty then s"$$($text)" else s"$$($text\n$docs)"
-    case WordPart.Arith(expr) => s"$$((${arithmetic(expr)}))"
+    case WordPart.Capture(commands, status) =>
+      val off = if pipefail && status == PipeStatus.Last && hasPipe(commands) then "set +o pipefail; " else ""
+      s"$$($off${inside(commands)})"
+    case WordPart.Arith(expr)               => s"$$((${arithmetic(expr)}))"
+    case WordPart.AnsiC(escaped)            => s"$$'$escaped'"
+    case WordPart.ArrayElem(name, _, index) => s"$${$name[${arithmetic(index)}]}"
+    case WordPart.ArrayLen(name, _)         => s"$${#$name[@]}"
+    case WordPart.BashSource0               => "${BASH_SOURCE[0]}"
 
   private def parameter(name: String, op: ParamOp): String = op match
     case ParamOp.Default(colon, word)         => s"$name${if colon then ":" else ""}-${operand(word)}"
@@ -472,7 +608,7 @@ private final class Render(indentWidth: Int, folders: Map[String, String] = Map.
     * outer ones, so to that search an inner text has no quotes, and what is between two inner texts has.
     */
   private def operand(word: Word): String =
-    val parts = word.normal
+    val parts = decoded(word)
     val plain = parts.forall { case WordPart.Lit(text) => Inert.matches(text); case _ => true }
     if plain then expansions(parts, "").mkString
     else

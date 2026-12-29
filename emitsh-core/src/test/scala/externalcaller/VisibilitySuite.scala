@@ -1,10 +1,13 @@
 package externalcaller
 
 import org.scalactic.source.Position
+import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 
-/** What another package cannot reach, under every phase of the compiler (VR-1, SR-3). */
-class VisibilitySuite extends AnyFunSuite:
+/** What another package cannot reach, under every phase of the compiler (VR-1, SR-3). Each snippet is a run of the compiler, so the
+  * tests run beside each other.
+  */
+class VisibilitySuite extends AnyFunSuite, ParallelTestExecution:
   private def errors(imports: String, code: String): List[String] =
     Scalac.errors(
       s"package someoneelse\nimport emitsh.*\n$imports\nobject Snippet:\n${code.linesIterator.map("  " + _).mkString("\n")}\n"

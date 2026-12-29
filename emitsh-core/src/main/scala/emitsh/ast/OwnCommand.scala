@@ -29,6 +29,7 @@ private[emitsh] enum OwnCommand(val text: String):
   case Continue extends OwnCommand("continue")
   case Exit extends OwnCommand("exit")
   case Return extends OwnCommand("return")
+  case Local extends OwnCommand("local")
 
   // Making and removing temporary directories.
   case Mktemp extends OwnCommand("mktemp")

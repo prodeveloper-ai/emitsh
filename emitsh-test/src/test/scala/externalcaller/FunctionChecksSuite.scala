@@ -651,6 +651,18 @@ class FunctionChecksSuite extends AnyFunSuite:
         val f = Target.Posix2017.shFn1[Num, Silent]("f")(n => { sh(stays); sh(echo(n + 1)) })
         HostAssert.assertCompiles(posix(sh(f(1))))
 
+  /** Builtins that these calls use in a way that a POSIX shell, or Bash 3.2, does not have. */
+  private val tooNew = Set("declare", "typeset", "local", "mapfile", "readarray", "let", "wait", "test", "[")
+
+  private def withTooNew(command: String, codes: ErrorCode*): List[ErrorCode] =
+    (if tooNew(command) then List(TargetBoundaryViolation) else Nil) ::: codes.toList
+
+  /** Nothing is wrong with the call but, for some, that the target does not have it. */
+  private def fine(command: String, unit: CompilationUnit[?, ?], context: String = "script:main"): Unit =
+    if tooNew(command) then check(unit, context, TargetBoundaryViolation)(command)
+    else
+      val _ = HostAssert.assertCompiles(unit)
+
   /** Each way of naming the variable of a builtin that changes it. */
   private def changing(name: String): List[(String, Command[Str])] = List(
     "read"      -> cmd("read", name),
@@ -672,12 +684,12 @@ class FunctionChecksSuite extends AnyFunSuite:
     "printf"    -> cmd("printf", "-v", name, "%s", "x"),
     "printf"    -> cmd("printf", s"-v$name", "%s", "x"),
     "readonly"  -> cmd("readonly", name),
-    "declare"   -> cmd("declare", "-i", name),
+    "declare"   -> cmd("declare", "-x", name),
     "typeset"   -> cmd("typeset", "+x", name),
     "local"     -> cmd("local", s"$name=1"),
     "mapfile"   -> cmd("mapfile", "-t", "-n", "5", name),
     "readarray" -> cmd("readarray", "-t", name),
-    "let"       -> cmd("let", s"$name += 1"),
+    "let"       -> cmd("let", s"$name = 1"),
     "wait"      -> cmd("wait", "-p", name),
   )
 
@@ -689,16 +701,187 @@ class FunctionChecksSuite extends AnyFunSuite:
     cmd("getopts", name, "other"),
     cmd("printf", "%s", name),
     cmd("printf", "--", "-v", name),
-    cmd("mapfile", "-c", name, "other"),
     cmd("echo", "read", name),
-    cmd("read", str"$name$scriptPath"),
     cmd("command", "-v", "read", name),
   )
+
+  test(
+    "SR-10: a builtin gets no name of a variable that only the running script knows, because Bash calculates with an index in it"
+  ):
+    val text = envVar[Str]("TEXT")
+    for
+      (command, call) <- List[(String, Command[Str])](
+        "read"     -> cmd("read", text),
+        "read"     -> cmd("read", "-r", str"n$text"),
+        "read"     -> cmd("read", "-ra", text),
+        "read"     -> cmd("read", str"a[$text]"),
+        "read"     -> cmd("read", "a[text]"),
+        "read"     -> cmd("read", allArgs),
+        "unset"    -> cmd("unset", str"a[$text]"),
+        "unset"    -> cmd("unset", "-v", text),
+        "unset"    -> cmd("command", "unset", "a[text]"),
+        "printf"   -> cmd("printf", "-v", str"a[$text]", "%s", "x"),
+        "printf"   -> cmd("printf", str"-v$text", "%s", "x"),
+        "wait"     -> cmd("wait", "-p", text),
+        "mapfile"  -> cmd("mapfile", "-t", text),
+        "declare"  -> cmd("declare", str"a[$text]=1"),
+        "declare"  -> cmd("declare", str"a[x=$text]=1"),
+        "local"    -> cmd("builtin", "local", str"a[$text]"),
+        "readonly" -> cmd("readonly", text),
+        "typeset"  -> cmd("typeset", text),
+        "test"     -> cmd("test", "-v", str"a[$text]"),
+        "["        -> cmd("[", "-v", text, "]"),
+      )
+    do
+      check(
+        posix(sh(call)),
+        "script:main",
+        withTooNew(command, UncheckedNumRead)*
+      )(s"$command gets the name of a variable", "files(n) = value")
+    for
+      call <- List[Command[Str]](
+        cmd("read", "-r", "other"),
+        cmd("read", "-p", text, "other"),
+        cmd("read", str"-p$text", "other"),
+        cmd("test", "-n", text),
+        cmd("unset", "a[0]"),
+        cmd("unset", "-f", text),
+        cmd("printf", "%s", text),
+        cmd("printf", "-v", "a[12]", "%s", text),
+        cmd("export", str"other=$text"),
+        cmd("readonly", str"other=$text"),
+        cmd("echo", str"a[$text]"),
+      )
+    do HostAssert.assertCompiles(posix(sh(call)))
+    for
+      (command, call) <- List[(String, Command[Str])](
+        "test"    -> cmd("test", "-v", "other"),
+        "mapfile" -> cmd("mapfile", "-t", "-n", text, "other"),
+        "declare" -> cmd("declare", str"other=$text"),
+        "declare" -> cmd("declare", str"other[1]+=$text"),
+        "let"     -> cmd("let", "other=1"),
+      )
+    do fine(command, posix(sh(call)))
+
+  test("SR-10: a builtin does not calculate with a text, nor read it as the items of an array"):
+    val text  = envVar[Str]("TEXT")
+    val calls = List[(String, Command[Str], String)](
+      ("let", cmd("let", text), "let calculates"),
+      ("let", cmd("let", str"n=$text"), "let calculates"),
+      ("let", cmd("builtin", "let", str"n=$text"), "let calculates"),
+      // The value of `k` or `n` is a text, and is calculated as well.
+      ("let", cmd("let", "n=k"), "let calculates"),
+      ("let", cmd("let", "n+=1"), "let calculates"),
+      ("let", cmd("let", "n++"), "let calculates"),
+      ("let", cmd("let", "n=1", "m=n"), "let calculates"),
+      ("let", cmd("let", allArgs), "let calculates"),
+      ("declare", cmd("declare", "-i", str"n=$text"), "declare -i calculates"),
+      ("declare", cmd("declare", "-xi", "n"), "declare -i calculates"),
+      ("typeset", cmd("typeset", "-i", "n"), "typeset -i calculates"),
+      ("local", cmd("command", "local", "-i", "n"), "local -i calculates"),
+      ("declare", cmd("declare", "-a", str"a=$text"), "declare -a reads a value"),
+      ("local", cmd("local", "-xa", str"a=$text"), "local -a reads a value"),
+      ("readonly", cmd("readonly", "-a", str"a=$text"), "readonly -a reads a value"),
+      ("readonly", cmd("builtin", "readonly", "-a", "b", str"a=$text"), "readonly -a reads a value"),
+    )
+    for ((command, call, says), i) <- calls.zipWithIndex do
+      withClue(i)(check(posix(sh(call)), "script:main", withTooNew(command, UncheckedNumRead)*)(
+        says,
+        "runs the commands in"
+      ))
+    check(posix(sh(cmd("declare", "-A", str"a=$text"))), "script:main", TargetBoundaryViolation, UncheckedNumRead)()
+    for call <- List[Command[Str]](cmd("readonly", "-a", "a=(1 2)"), cmd("readonly", "-a", "a")) do
+      HostAssert.assertCompiles(posix(sh(call)))
+
+  test(
+    "SR-10: a word that could be an option with the name of a variable is refused, where the shell looks for options"
+  ):
+    val x     = envVar[Str]("X")
+    val y     = envVar[Str]("Y")
+    val calls = List[(String, Command[Str], String)](
+      ("test", cmd("test", x, y), "a condition"),
+      ("[", cmd("[", x, y, "]"), "a condition"),
+      ("test", cmd("test", "!", x, y), "a condition"),
+      ("test", cmd("test", "-n", "a", "-a", x, y), "a condition"),
+      ("test", cmd("test", str"-$x", y), "a condition"),
+      ("test", cmd("command", "test", str"${x}v", str"a[$y]"), "a condition"),
+      ("test", cmd("test", x, "a[k]"), "a condition"),
+      ("test", cmd("test", allArgs), "a condition"),
+      ("test", cmd("test", "-n", allArgs), "a condition"),
+      ("printf", cmd("printf", x, y), "cmd(\"printf\", \"--\", ...)"),
+      ("printf", cmd("printf", allArgs), "cmd(\"printf\", \"--\", ...)"),
+      ("printf", cmd("printf", str"-$x", "a"), "cmd(\"printf\", \"--\", ...)"),
+      ("printf", cmd("printf", "-v", "n", x, y), "cmd(\"printf\", \"--\", ...)"),
+      ("wait", cmd("wait", x, y), "waitFor(job, ...)"),
+      ("wait", cmd("wait", allArgs), "waitFor(job, ...)"),
+    )
+    for ((command, call, says), i) <- calls.zipWithIndex do
+      withClue(i)(check(posix(sh(call)), "script:main", UncheckedNumRead)(
+        s"$command gets a word that could turn out to be -",
+        says
+      ))
+    // With -n, wait takes the option even without a job after it.
+    check(posix(sh(cmd("wait", "-n", x))), "script:main", TargetBoundaryViolation, UncheckedNumRead)()
+    for
+      (call, i) <- List[Command[Str]](
+        cmd("test", x),
+        cmd("test", "-f", x),
+        cmd("test", "!", "-f", x),
+        cmd("test", "!", x),
+        cmd("test", x, "=", y),
+        cmd("test", x, "-eq", y),
+        cmd("test", x, "-a", "-n", y),
+        cmd("test", "-f", x, "-a", "-d", y),
+        cmd("test", str"/$x", y),
+        cmd("[", x, "!=", y, "]"),
+        cmd("printf", x),
+        cmd("printf", "--", x, y),
+        cmd("printf", "%s", x, y),
+        cmd("printf", "%s", allArgs),
+        cmd("printf", str"%s$x", y),
+        printf("%s", x, y),
+        echo(x, y),
+        cmd("wait", x),
+        cmd("wait", "--", x, y),
+      ).zipWithIndex
+    do withClue(i)(HostAssert.assertCompiles(posix(sh(call))))
+    HostAssert.assertCompiles(posix(when(x === y && nonEmpty(x) && isFile(arg[Path](1)))(sh(trueCmd))))
+
+  test("PR-3: a plain command that not every shell of the target has is refused"):
+    for
+      (says, call) <- List[(String, Command[Str])](
+        "set -o pipefail" -> cmd("set", "-o", "pipefail"),
+        "set -o pipefail" -> cmd("set", "-euo", "pipefail"),
+        "set -o pipefail" -> cmd("command", "set", "+o", "pipefail"),
+        "local"           -> cmd("local", "x"),
+        "declare"         -> cmd("declare", "-A", "x"),
+        "typeset"         -> cmd("typeset", "x"),
+        "mapfile"         -> cmd("mapfile", "-c", "n", "x"),
+        "readarray"       -> cmd("readarray", "x"),
+        "shopt"           -> cmd("shopt", "-s", "nullglob"),
+        "test -v"         -> cmd("test", "-v", "x"),
+        "[ -v"            -> cmd("[", "!", "-v", "x", "]"),
+        "wait -n"         -> cmd("wait", "-n"),
+      )
+    do
+      refused(sh(call), TargetBoundaryViolation)(s"$says is written for posix-2017")
+      check(posix(sh(call)), "script:main", TargetBoundaryViolation)(s"$says is written for posix-2017")
+    for call <- List(
+        cmd("set", "-o", "noglob"),
+        cmd("set", "--", "-o", "pipefail"),
+        cmd("echo", "local"),
+        cmd("wait"),
+        cmd("test", "x", "=", "-v"),
+        cmd("[", "x", "!=", "-v", "]"),
+        cmd("test", "-v", "=", "x")
+      )
+    do
+      HostAssert.assertCompiles(posix(sh(call)))
 
   test("AR-4, SR-10: a builtin does not change a variable of the function that it names"):
     for ((command, call), i) <- changing("n").zipWithIndex do
       withClue(i):
-        refused({ val n = define("n", 1); sh(call); sh(echo(n + 1)) }, HygieneCollision)(
+        refused({ val n = define("n", 1); sh(call); sh(echo(n + 1)) }, withTooNew(command, HygieneCollision)*)(
           s"$command would change \"n\" of the shell",
           "_f_n there",
           "envVar"
@@ -711,35 +894,46 @@ class FunctionChecksSuite extends AnyFunSuite:
     for ((command, call), i) <- changing("n").zipWithIndex do
       withClue(i):
         val f = fn("f")(sh(call))
-        check(posix { val n = define("n", 1); sh(f()); sh(echo(n + 1)) }, "fn:f", DuplicateLocalVar)(
+        check(
+          posix { val n = define("n", 1); sh(f()); sh(echo(n + 1)) },
+          "fn:f",
+          withTooNew(command, DuplicateLocalVar)*
+        )(
           s"$command would change the variable \"n\" of the script",
           "any text"
         )
         // The script defines no such variable.
-        HostAssert.assertCompiles(posix { val m = define("m", 1); sh(f()); sh(echo(m + 1, envVar[Str]("n"))) })
+        fine(command, posix { val m = define("m", 1); sh(f()); sh(echo(m + 1, envVar[Str]("n"))) }, "fn:f")
     for ((command, call), i) <- changing("_a_n").zipWithIndex do
       withClue(i):
         val a = fn("a") { val n = define("n", 1); sh(echo(n + 1)) }
         check(
           posix { sh(a()); sh(fn("f")(sh(call))()) },
           "fn:f",
-          HygieneCollision
+          withTooNew(command, HygieneCollision)*
         )(command, "\"n\" of the function \"a\"")
-        check(posix { sh(a()); sh(call) }, "script:main", HygieneCollision)(command, "\"n\" of the function \"a\"")
+        check(posix { sh(a()); sh(call) }, "script:main", withTooNew(command, HygieneCollision)*)(
+          command,
+          "\"n\" of the function \"a\""
+        )
 
   test(
     "SR-10: a script does not change its numbers with any builtin, nor a text with one that emitsh has an operation for"
   ):
     for ((command, call), i) <- changing("n").zipWithIndex do
       withClue(i):
-        check(posix { val n = define("n", 1); sh(call); sh(echo(n + 1)) }, "script:main", DuplicateLocalVar)(
+        check(
+          posix { val n = define("n", 1); sh(call); sh(echo(n + 1)) },
+          "script:main",
+          withTooNew(command, DuplicateLocalVar)*
+        )(
           s"$command would change the variable \"n\"",
           "envVar[Str](\"answer\")",
           "parseNum makes it a number"
         )
         val text = posix { val n = define("n", "x"); sh(call); sh(echo(n)) }
         if Set("read", "unset", "export")(command) then check(text, "script:main", DuplicateLocalVar)()
-        else HostAssert.assertCompiles(text)
+        else fine(command, text)
     for (call, i) <- harmless("n").zipWithIndex do
       withClue(i)(HostAssert.assertCompiles(posix { val n = define("n", 1); sh(call); sh(echo(n + 1)) }))
     // What the hint says works.

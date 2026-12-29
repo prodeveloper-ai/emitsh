@@ -67,6 +67,28 @@ object WordOf extends WordOfNumber:
   given expression[A <: Str]: WordOf[Expr[A], A] with
     private[emitsh] def wordOf(value: Expr[A]): Ast.Word = value.word
 
+/** Evidence that these values, all of type `V`, can be elements of an array of type `A`. */
+@implicitNotFound(
+  "The elements of an array are words of its type, ${A}, or spreads of such words, as allArgs is for a Str, and here one is of type ${V}. " +
+    "Write path(\"/tmp\") for a Path and an Int for a Num. A capture goes to a variable first, " +
+    "val x = define(\"x\", capture(...) orElse exit(1)), and is one element, which the shell does not split. For the lines of a command, " +
+    "append each in a whileRead."
+)
+sealed trait Elements[-V, A <: Str]:
+  private[emitsh] def itemOf(value: V): Ast.ArgItem
+
+sealed trait ElementsOfText:
+  given anyText: Elements[WordArg, Str] with
+    private[emitsh] def itemOf(value: WordArg): Ast.ArgItem = argItem(value)
+
+sealed trait ElementsOfNumbers extends ElementsOfText:
+  given anyNumber: Elements[NumArg | Spread[Num], Num] with
+    private[emitsh] def itemOf(value: NumArg | Spread[Num]): Ast.ArgItem = argItem(value)
+
+object Elements extends ElementsOfNumbers:
+  given expression[A <: Str]: Elements[Expr[A] | Spread[A], A] with
+    private[emitsh] def itemOf(value: Expr[A] | Spread[A]): Ast.ArgItem = argItem(value)
+
 /** Evidence that the items of a loop, all of type `V`, make a variable of type `A`. A redirection among them is no item. */
 @implicitNotFound(
   "A loop goes over words and spreads such as allArgs, and this one has items of type ${V}. A capture goes to a variable first, " +

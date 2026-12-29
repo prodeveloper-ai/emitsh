@@ -12,7 +12,7 @@ private[compiler] object Verify:
   def apply(
       script: LinkedScript,
       hygienic: Hygienic,
-      unused: List[String],
+      unused: List[UnusedVars.Variable],
       config: CompileConfig,
       errors: ListBuffer[ScriptError],
   ): Unit =
@@ -28,7 +28,7 @@ private[compiler] object Verify:
         .check(List(statement(check)))
     recursion(functions, errors)
     Traps(script, config, errors).check()
-    Names(hygienic, script.checks.map(statement), errors).check()
+    Names(hygienic, functions, script.checks.map(statement), errors).check()
     exports(script, errors)
     if config.failOnUnusedPureVars then unusedVars(hygienic, unused, errors)
 
@@ -55,6 +55,10 @@ private[compiler] object Verify:
         "Leave the option out, and ask with commandCheck after the change. Or start the script with the right PATH. For one command, " +
           "write withEnv(\"PATH\", ...).",
       )
+    bashOnly(script, errors)
+    tooNew(script, errors)
+    masked(script, errors)
+    joined(script, errors)
     val unit   = if script.isLibrary then "library" else "script"
     val needed = Caps.mktemp.ids.head
     for (context, body, has) <- ("script:main", script.main, script.caps.ids) ::
@@ -84,9 +88,102 @@ private[compiler] object Verify:
           s"Declare it with withCaps on the target of the $unit.",
         )
 
-  /** Every call of a function has the same variables, so an inner call would change those of the outer one. */
+  /** Every list of statements that is compiled, with the target it is written for. */
+  private def parts(script: LinkedScript): List[(String, TargetId, List[Stmt])] =
+    ("script:main", script.targetId, script.main) ::
+      script.functions.inOrder.map(fn => (s"fn:${fn.name}", fn.targetId, fn.body)) :::
+      script.checks.map(check => (s"capability:${check.capability}", script.targetId, List(statement(check))))
+
+  /** What only Bash has. The types refuse it in a script for a POSIX shell, but a value that one block has made can reach another. */
+  private def bashOnly(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
+    for
+      (context, target, body) <- parts(script) if target == TargetId.Posix2017
+      what                    <- Tree.all(body).flatMap(ofBash).toList.distinct
+    do
+      errors += ScriptError(
+        ErrorCode.TargetBoundaryViolation,
+        s"$what is a construct of Bash, and this is written for ${target.headerId}, whose shells need not have it",
+        context,
+        "Write it with what every shell has, or for Target.Bash32.",
+      )
+
+  /** A plain command that the oldest shell of the target does not have, or not with this option. */
+  private def tooNew(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
+    for
+      (context, target, body) <- parts(script)
+      what <- Tree.all(body).collect { case cmd: Pipeline.Cmd => Invocation.of(cmd).tooNewFor(target) }
+        .flatten.toList.distinct
+    do
+      val (missing, hint) =
+        if target == TargetId.Posix2017 then
+          (
+            "POSIX does not have it, and neither has every sh",
+            "Write it with what every shell has, or for Target.Bash32. A function has variables of its own by itself, with define.",
+          )
+        else
+          (
+            "Bash 3.2, the one of macOS, does not have it",
+            "Use what emitsh has in its place: defineArray, whileRead and whileReadNul to fill an array, waitFor for a job, and " +
+              "nonEmpty(envVar[Str](\"name\").orDefault(\"\")) for a variable that may not be set.",
+          )
+      errors += ScriptError(
+        ErrorCode.TargetBoundaryViolation,
+        s"$what is written for ${target.headerId}, and $missing",
+        context,
+        hint
+      )
+
+  private def ofBash(node: Node): Option[String] = node match
+    case WordPart.AnsiC(_)                                    => Some("ansiC, $'...',")
+    case WordPart.BashSource0                                 => Some("bashSource0, ${BASH_SOURCE[0]},")
+    case Redirect.HereString(_, _)                            => Some("a here-string, <<<,")
+    case Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _) => Some("a process substitution, <(...),")
+    case Cond.BashGlobMatch(_, _) | Cond.BashRegexMatch(_, _) => Some("a match in [[ ... ]]")
+    case Pipeline.ReadInto(_, _, _, true, _)                  => Some("read -d ''")
+    case ArgItem.AllArray(name, _)                            => Some(s"the array \"$name\"")
+    case WordPart.ArrayElem(name, _, _)                       => Some(s"the array \"$name\"")
+    case WordPart.ArrayLen(name, _)                           => Some(s"the array \"$name\"")
+    case Stmt.ArrayDecl(name, _, _, _)                        => Some(s"the array \"$name\"")
+    case Stmt.ArrayAppend(name, _, _)                         => Some(s"the array \"$name\"")
+    case Stmt.ArraySet(name, _, _, _)                         => Some(s"the array \"$name\"")
+    case _                                                    => None
+
+  /** `local x=$(...)` has the status of `local`. emitsh writes the two apart, and a plain command must not join them again. */
+  private def masked(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
+    for
+      (context, _, body) <- parts(script)
+      command            <- Tree.all(body).collect { case cmd: Pipeline.Cmd => Invocation.of(cmd) }
+        .filter(_.assignsCapture).flatMap(_.name).toList.distinct
+    do
+      errors += ScriptError(
+        ErrorCode.SplitLocalViolation,
+        s"$command gets a value with a capture in it. The status is then that of $command, so a failure of the captured commands goes " +
+          "unnoticed, also under set -e",
+        context,
+        "Give the capture to a variable with define first, val x = define(\"x\", capture(...) orElse exit(1)), which a function of Bash " +
+          "declares local by itself. For other commands pass it on with exportVar(x) or withEnv.",
+      )
+
+  /** With an empty IFS, Bash up to 4.3 makes one word of all elements in `${a[@]+"${a[@]}"}`, and without the first part it stops at an
+    * empty array under `set -u`.
+    */
+  private def joined(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
+    val all    = parts(script)
+    val spread = all.iterator.flatMap((_, _, body) => Tree.all(body)).collectFirst { case ArgItem.AllArray(name, _) =>
+      name
+    }
+    for name <- spread; (context, _, body) <- all if Startup.changes("IFS", body) do
+      errors += ScriptError(
+        ErrorCode.TargetBoundaryViolation,
+        s"this changes IFS, and the elements of \"$name\" are spread into words. With an empty IFS, Bash 3.2 to 4.3 would join them all " +
+          "into one word",
+        context,
+        "Set IFS for one command only, with withEnv(\"IFS\", ...). readLine and whileRead need no change of it.",
+      )
+
+  /** Every call of a POSIX function has the same variables, so an inner call would change those of the outer one. */
   private def recursion(functions: Functions, errors: ListBuffer[ScriptError]): Unit =
-    for fn <- functions.inOrder if functions.isRecursive(fn) do
+    for fn <- functions.inOrder if !Transform.hasLocal(fn) && functions.isRecursive(fn) do
       Tree.definitions(fn.body).map(_._1).distinct match
         case Nil   => ()
         case names =>
@@ -102,7 +199,8 @@ private[compiler] object Verify:
             s"the function \"${fn.name}\" calls itself$way and has $vars. A shell without `local` has each variable once, so " +
               "the inner call would change those of the outer one",
             s"fn:${fn.name}",
-            "Write a loop in place of the recursion, or use only the parameters of the function, which every call has for itself.",
+            "Write a loop in place of the recursion, or use only the parameters of the function, which every call has for itself. A function " +
+              "for Target.Bash32 has its variables for each call.",
           )
 
   private def exports(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
@@ -115,12 +213,17 @@ private[compiler] object Verify:
         "Take a Str, and check it inside the function: val n = define(\"n\", parseNum(text) orElse returnCode(2)).",
       )
 
-  private def unusedVars(hygienic: Hygienic, unused: List[String], errors: ListBuffer[ScriptError]): Unit =
+  private def unusedVars(
+      hygienic: Hygienic,
+      unused: List[UnusedVars.Variable],
+      errors: ListBuffer[ScriptError]
+  ): Unit =
     val ofFunctions = hygienic.functions.flatMap(f =>
-      Tree.definitions(f.fn.body).map((name, _) => Transform.nameOf(f.fn, name) -> (f.fn, name))
+      Tree.definitions(f.fn.body).map((name, scope) => (Transform.nameOf(f.fn, name), scope) -> (f.fn, name))
     ).toMap
-    for name <- unused do
-      val (context, shown) = ofFunctions.get(name).fold(("script:main", name))((fn, own) => (s"fn:${fn.name}", own))
+    for (name, scope) <- unused do
+      val (context, shown) =
+        ofFunctions.get((name, scope)).fold(("script:main", name))((fn, own) => (s"fn:${fn.name}", own))
       // A parameter that nothing reads is part of how the function is called.
       if !shown.forall(_.isDigit) then
         errors += ScriptError(
@@ -131,12 +234,21 @@ private[compiler] object Verify:
         )
 
 /** Names that mean one thing in one part of a unit and another in the next, although the shell knows only the name. */
-private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuffer[ScriptError]):
+private final class Names(
+    script: Hygienic,
+    linked: Functions,
+    checks: List[Stmt],
+    errors: ListBuffer[ScriptError]
+):
   /** A variable: its name in the shell, the function that it belongs to, and its name there. */
   private final case class Defined(name: String, fn: Option[FnDef], own: String):
     def shown: String = fn.fold(s"the variable \"$own\" of the script")(f =>
-      s"the variable \"$own\" of the function \"${f.name}\", which is $name in the shell"
+      s"the variable \"$own\" of the function \"${f.name}\"" +
+        (if name == own then "" else s", which is $name in the shell")
     )
+
+    /** Whether it is `local` to a function of Bash under the name that the author gave it. */
+    def isLocal: Boolean = fn.isDefined && name == own
 
   private val functions = script.functions.map(_.fn)
 
@@ -149,10 +261,32 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
   /** The variables of the script that can stand in arithmetic. */
   private val numbers = Tree.numbers(script.main)
 
-  private val definers: Map[String, List[Defined]] = defined.distinctBy(d => (d.name, d.fn.map(_.name))).groupBy(_.name)
+  private val (locals, globals) = defined.distinctBy(d => (d.name, d.fn.map(_.name))).partition(_.isLocal)
+
+  /** The variables that the whole script has once. */
+  private val definers: Map[String, List[Defined]] = globals.groupBy(_.name)
+
+  /** The functions that a trap can call, which it does wherever the script is. */
+  private val byTraps: Set[String] =
+    val roots = script.bodies.flatMap(Tree.all(_)).flatMap:
+      case Stmt.Trap(action, _)                                   => Tree.calls(action)
+      case cmd: Pipeline.Cmd if Invocation.of(cmd).trap.isDefined => Tree.calls(List(cmd))
+      case _                                                      => Nil
+    linked.reachable(roots).map(_.name).toSet
+
+  /** The variable that a function of Bash has under this name, and that `user` would find in place of another: Bash looks for a name in
+    * the running function, then in the one that called it, and so on. A trap can run inside any function.
+    */
+  private def hiding(name: String, user: Option[FnDef], inTrap: Boolean): Option[Defined] =
+    locals.find: local =>
+      local.name == name && local.fn.exists: owner =>
+        inTrap || user.exists(u => byTraps(u.name) || linked.reachable(List(owner)).exists(_.name == u.name))
 
   def check(): Unit =
-    for case (_, first :: second :: _) <- definers.toList.sortBy(_._1) do
+    // A function of Bash can call one whose variables have names for the whole script.
+    val clashes = definers.values.map(_.take(2)).filter(_.sizeIs == 2).toList :::
+      locals.flatMap(local => definers.getOrElse(local.name, Nil).find(_.fn.isDefined).map(List(_, local)))
+    for case first :: second :: _ <- clashes.sortBy(_.head.name) do
       collision(
         second.fn,
         s"${second.shown}, has the same name as ${first.shown}",
@@ -170,8 +304,11 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
       programs(fn, body)
       changes(fn, body)
       mentions(fn, body)
+      hidden(fn, body)
+    passedOn()
     for fn <- functions do
       capitals(fn)
+      statusOfCaller(fn)
       if fn.name == IdentMacro.NotFoundHandler then
         collision(
           Some(fn),
@@ -179,22 +316,93 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
           "Rename the function, or its Namespace.",
         )
 
-  /** Names without a small letter are for the shell and for other programs, which would see nothing of the variable `_f_PATH`. */
+  /** A trap that uses a variable of the script finds the one of a function of Bash if it runs inside that. Bash 3.2 and 5.2 do not even
+    * agree on whether the trap for EXIT does.
+    */
+  private def hidden(user: Option[FnDef], body: List[Stmt]): Unit =
+    val used = Tree.all(body).collect { case Stmt.Trap(action, _) => action }.flatMap(action =>
+      Tree.definitions(action).map(_._1) ::: Tree.all(action).flatMap(named).toList
+    )
+    // One that the function itself has is refused as such.
+    val own = user.toSet.flatMap(fn => Tree.definitions(fn.body).map(_._1))
+    for name <- used.toList.distinct if !own(name); owner <- hiding(name, None, inTrap = true) do
+      collision(
+        user,
+        s"a trap uses \"$name\", and it can run inside \"${owner.fn.fold("")(_.name)}\", where Bash finds ${owner.shown} in its place",
+        "Choose another name for one of them.",
+      )
+
+  /** The variable that a node reads or changes. */
+  private def named(node: Node): Option[String] = node match
+    case WordPart.VarRef(name, _)            => Some(name)
+    case ArithExpr.VarRef(name, _)           => Some(name)
+    case WordPart.ArrayElem(name, _, _)      => Some(name)
+    case WordPart.ArrayLen(name, _)          => Some(name)
+    case ArgItem.AllArray(name, _)           => Some(name)
+    case Pipeline.ReadInto(name, _, _, _, _) => Some(name)
+    case Stmt.Reassign(name, _, _)           => Some(name)
+    case Stmt.SaveLastStatus(name, _, _)     => Some(name)
+    case Stmt.ArrayAppend(name, _, _)        => Some(name)
+    case Stmt.ArraySet(name, _, _, _)        => Some(name)
+    case Stmt.ExportVar(name, _)             => Some(name)
+    case Stmt.UnsetEnv(name)                 => Some(name)
+    case _                                   => None
+
+  /** A variable that is exported stays so for a `local` of the same name, and the programs that the function starts get that one. */
+  private def passedOn(): Unit =
+    for
+      (user, body) <- (None, script.main) :: script.functions.map(f => (Some(f.fn), f.body))
+      (name, of)   <- Tree.all(body).collect { case Stmt.ExportVar(name, of) => (name, of) }.toList.distinct
+      owner        <- locals.find(_.name == name)
+      if !(of.isDefined && user.isDefined)
+    do
+      collision(
+        user,
+        s"exportVar passes \"$name\" on to all programs, and those that \"${owner.fn.fold("")(_.name)}\" starts would get ${owner.shown} " +
+          "in its place",
+        "Choose another name for the variable of the function.",
+      )
+
+  /** Names without a small letter are for the shell and for other programs, which would see nothing of the variable `_f_PATH`. In a
+    * function of Bash, `local PATH` stands before `PATH=$(...)`, and the captured programs would not be found.
+    */
   private def capitals(fn: FnDef): Unit =
     for name <- Tree.definitions(fn.body).map(_._1).distinct if !name.forall(_.isDigit) && !UnusedVars.isOwn(name) do
+      val why =
+        if Transform.hasLocal(fn) then
+          s"\"$name\" would be local to this function. Names like this one have a meaning for the shell and for other programs, and those " +
+            "that the function starts before it gives a value would find none, not even in PATH"
+        else
+          s"\"$name\" would be ${Transform.nameOf(fn, name)} in the shell, because the variables of a function get names of their own, " +
+            "and names like this one have a meaning for the shell and for other programs, which would not notice"
       collision(
         Some(fn),
-        s"\"$name\" would be ${Transform.nameOf(fn, name)} in the shell, because the variables of a function get names of their own, " +
-          "and names like this one have a meaning for the shell and for other programs, which would not notice",
+        why,
         s"To change the variable that they use, write envVar[Str](\"$name\") := ..., which stays changed after the function, or " +
           s"withEnv(\"$name\", ...) for one command. For a variable of the function choose a name with a small letter.",
       )
 
+  /** The variable of a loop that starts with `$?` is declared at the start of a function of Bash, and `local` sets `$?` to 0. */
+  private def statusOfCaller(fn: FnDef): Unit =
+    if Transform.hasLocal(fn) && UnusedVars.startsWithStatus(fn, linked) then
+      for name <- UnusedVars.loopsWithStatus(fn.body).headOption do
+        errors += ScriptError(
+          ErrorCode.SplitLocalViolation,
+          s"the function \"${fn.name}\" starts with the status of the command before its call, and its loop over \"$name\" starts with a " +
+            "status as well. Bash would lose one of them when it declares the variable of the loop",
+          context(Some(fn)),
+          "Save the status before the loop, with defineLastStatus(\"status\"), and use the variable in the loop.",
+        )
+
   /** A builtin such as `read` changes the variable that has this name in the shell, whatever Scala knows about it. */
   private def changes(user: Option[FnDef], body: List[Stmt]): Unit =
-    val changed = Tree.all(body).collect { case cmd: Pipeline.Cmd => Invocation.of(cmd) }
-      .flatMap(call => call.variables.map(call.name.mkString -> _)).toList.distinct
-    val own = user.toSet.flatMap(fn => Tree.definitions(fn.body).map(_._1))
+    val calls   = Tree.all(body).collect { case cmd: Pipeline.Cmd => Invocation.of(cmd) }.toList
+    val changed = calls.flatMap(call => call.variables.map(call.name.mkString -> _)).distinct
+    val own     = user.toSet.flatMap(fn => Tree.definitions(fn.body).map(_._1))
+    val numeric = user.fold(numbers)(fn => Tree.numbers(fn.body))
+    for (command, risk) <- calls.flatMap(call => call.risk.map(call.name.mkString -> _)).distinct do
+      val (message, hint) = explained(command, risk)
+      errors += ScriptError(ErrorCode.UncheckedNumRead, message, context(user), hint)
     for (command, name) <- changed do
       val advice = command match
         case "read"   => "Write readLine, or defineRead for a new variable. For an option that these do not have, give"
@@ -211,6 +419,15 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
           s"$command would change \"$name\", a name that ${Product.name} keeps for code that it generates",
           hint
         )
+      else if own(name) && user.exists(Transform.hasLocal) then
+        if Names.Replaced(command) || numeric(name) then
+          errors += ScriptError(
+            ErrorCode.DuplicateLocalVar,
+            s"$command would change the variable \"$name\" of this function, and ${Product.name} does not know what it holds then. A number " +
+              "could become any text, and Bash runs the commands in a text that it calculates with",
+            context(user),
+            hint,
+          )
       else if own(name) then
         for fn <- user do
           collision(
@@ -219,7 +436,7 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
             hint,
           )
       else
-        for owner <- definers.getOrElse(name, Nil).headOption do
+        for owner <- hiding(name, user, inTrap = false).orElse(definers.getOrElse(name, Nil).headOption) do
           if owner.fn.isDefined then
             collision(
               user,
@@ -235,6 +452,33 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
               hint,
             )
 
+  private def explained(command: String, risk: Risk): (String, String) =
+    val index =
+      "Bash calculates with the index in a name such as x[...], and runs the commands in a text that it calculates with"
+    risk match
+      case Risk.OpenName => (
+          s"$command gets the name of a variable that only the running script knows. $index",
+          "Write the name in the script. For an element of an array use its operations, as in files(n) = value, where n is a number.",
+        )
+      case Risk.Calculation(by) => (
+          s"$by calculates with what it gets, and with the text in every variable that is named there. Bash runs the commands in a text " +
+            "that it calculates with",
+          "Define a number, val n = define(\"n\", 1), and calculate with n + 1. A text from outside becomes a number with " +
+            "parseNum(text) orElse exit(1).",
+        )
+      case Risk.Items(by) => (
+          s"$by reads a value that only the running script knows as the items of an array, as it reads a script, and runs the commands in it",
+          "Write defineArray(\"name\", item, ...) for Target.Bash32, where each item stays one text.",
+        )
+      case Risk.HiddenOption(letter) =>
+        val hint = command match
+          case "printf" =>
+            "Write cmd(\"printf\", \"--\", ...), after which nothing is an option, or printf(\"%s\\n\", ...)."
+          case "wait" => "Write waitFor(job, ...), or cmd(\"wait\", \"--\", ...), after which nothing is an option."
+          case _      =>
+            "Ask with a condition, as in x === y, nonEmpty(x) or isFile(x), or write the operator in the script: cmd(\"test\", \"-n\", x)."
+        (s"$command gets a word that could turn out to be -$letter, with the name of a variable after it. $index", hint)
+
   /** A command that calls the function by its name can give it any text. */
   private def mentions(user: Option[FnDef], body: List[Stmt]): Unit =
     val named = Tree.all(body).collect { case WordPart.FnName(fn) if fn.hasNumParam => fn.name }.toList.distinct
@@ -248,7 +492,7 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
       )
 
   private def exported(fn: Option[FnDef]): Unit =
-    for f <- fn do
+    for f <- fn if !Transform.hasLocal(f) do
       val own = Tree.definitions(f.body).toSet
       for case Stmt.ExportVar(name, Some(scope)) <- Tree.all(f.body) if own((name, scope)) do
         collision(
@@ -265,7 +509,11 @@ private final class Names(script: Hygienic, checks: List[Stmt], errors: ListBuff
       case Stmt.Reassign(name, None, _) => name
       case Stmt.ExportVar(name, None)   => name
       case Stmt.UnsetEnv(name)          => name
-    for name <- names.toList.distinct; owner <- definers.getOrElse(name, Nil) if owner.fn.isDefined || user.isDefined do
+    for
+      name  <- names.toList.distinct
+      owner <- definers.getOrElse(name, Nil) ::: hiding(name, user, inTrap = false).toList
+      if owner.fn.isDefined || user.isDefined
+    do
       if owner.fn.isDefined then
         collision(
           user,

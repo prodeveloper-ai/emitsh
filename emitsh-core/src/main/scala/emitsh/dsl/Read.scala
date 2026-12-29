@@ -14,15 +14,21 @@ import emitsh.types.*
   * The shell runs a pipe, a capture and a background job in copies of itself, so the script would not get the line; compiling that is
   * refused.
   */
-def readLine(target: Var[Str]): SingleCmd[Silent] = read(target, rawMode = false)
+def readLine(target: Var[Str]): SingleCmd[Silent] = read(target, ReadMode.Line)
 
 /** Reads a line as the shell does by default: `read name`. It drops blanks around the line, takes a backslash for an escape, and joins
   * a line that ends in one with the next.
   */
-def readLineRaw(target: Var[Str]): SingleCmd[Silent] = read(target, rawMode = true)
+def readLineRaw(target: Var[Str]): SingleCmd[Silent] = read(target, ReadMode.RawLine)
 
-private def read(target: Var[Str], rawMode: Boolean): SingleCmd[Silent] =
-  new RedirectableCmd(Pipeline.ReadInto(target.name, target.ownerScopeId, rawMode, nulDelimited = false, Nil))
+/** What one `read` takes: a line as it is, a line as `read` without options has it, or in Bash all up to a NUL character. */
+private[emitsh] enum ReadMode:
+  case Line, RawLine, Nul
+
+private[emitsh] def read(target: Var[Str], mode: ReadMode): SingleCmd[Silent] =
+  new RedirectableCmd(
+    Pipeline.ReadInto(target.name, target.ownerScopeId, mode == ReadMode.RawLine, mode == ReadMode.Nul, Nil)
+  )
 
 /** Declares a variable and reads a line into it, also a last line without a newline. If there is no line, the script ends under
   * `set -e`, without a message; to handle that, define the variable with an empty text and write `run(readLine(line) || ...)`.
@@ -37,10 +43,14 @@ inline def defineReadRaw(inline name: String)(using Builder[Posix2017, Capabilit
 /** What [[defineRead]] expands to in the caller's code; only its check can make `name`. */
 def checkedDefineRead(name: Checked[IdentMacro.VarName, String], rawMode: Boolean)(using
     b: Builder[Posix2017, Capability]
+): Var[Str] = defineWith(name, if rawMode then ReadMode.RawLine else ReadMode.Line)
+
+private[emitsh] def defineWith(name: Checked[IdentMacro.VarName, String], mode: ReadMode)(using
+    b: Builder[Posix2017, Capability]
 ): Var[Str] =
   val variable = empty(name)
   val isLine   = Command.own[Silent](OwnCommand.Test, "-n", variable, "]")
-  b.emit(Stmt.Run(AndOr.Or(read(variable, rawMode).ast, isLine.ast)))
+  b.emit(Stmt.Run(AndOr.Or(read(variable, mode).ast, isLine.ast)))
   variable
 
 /** Runs the body for every line of standard input, or of the input that the redirections give:
@@ -70,8 +80,15 @@ def checkedWhileRead[T <: ShellTarget, C <: Capability](
     rawMode: Boolean,
     redirects: RedirectSpec*
 )(using b: Builder[T, C])(body: Builder[T, C] ?=> Var[Str] => Unit): Unit =
+  loopWith(name, if rawMode then ReadMode.RawLine else ReadMode.Line, redirects)(body)
+
+private[emitsh] def loopWith[T <: ShellTarget, C <: Capability](
+    name: Checked[IdentMacro.VarName, String],
+    mode: ReadMode,
+    redirects: Seq[RedirectSpec]
+)(using b: Builder[T, C])(body: Builder[T, C] ?=> Var[Str] => Unit): Unit =
   val variable = empty(name)
-  loopWhile(succeeds(read(variable, rawMode)) || nonEmpty(variable), redirects*)(body(variable))
+  loopWhile(succeeds(read(variable, mode)) || nonEmpty(variable), redirects*)(body(variable))
 
 /** A variable has a value before anything reads into it. */
 private def empty(name: Checked[IdentMacro.VarName, String])(using b: Builder[?, ?]): Var[Str] =

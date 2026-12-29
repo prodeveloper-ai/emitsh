@@ -19,6 +19,11 @@ private[emitsh] abstract class Rewrite:
     case Stmt.Reassign(name, None, value)          => Stmt.Reassign(name, None, assigned(value))
     case Stmt.Reassign(name, Some(scope), value)   =>
       named(name, scope)((n, s) => Stmt.Reassign(n, Some(s), assigned(value)))
+    case Stmt.ArrayDecl(name, scope, items, isNumber) =>
+      named(name, scope)(Stmt.ArrayDecl(_, _, items.map(item), isNumber))
+    case Stmt.ArrayAppend(name, scope, items)     => named(name, scope)(Stmt.ArrayAppend(_, _, items.map(item)))
+    case Stmt.ArraySet(name, scope, index, value) =>
+      named(name, scope)(Stmt.ArraySet(_, _, arithmetic(index), word(value)))
     case Stmt.SaveLastStatus(name, scope, isDecl) => named(name, scope)(Stmt.SaveLastStatus(_, _, isDecl))
     case Stmt.ExportVar(name, None)               => stmt
     case Stmt.ExportVar(name, Some(scope))        => named(name, scope)((n, s) => Stmt.ExportVar(n, Some(s)))
@@ -92,31 +97,39 @@ private[emitsh] abstract class Rewrite:
     case Redirect.FromFile(fd, path)               => Redirect.FromFile(fd, word(path))
     case Redirect.Dup(_, _, _) | Redirect.Close(_) => r
     case Redirect.HereDoc(fd, delimiter, body)     => Redirect.HereDoc(fd, delimiter, body.map(word))
+    case Redirect.HereString(fd, text)             => Redirect.HereString(fd, word(text))
+    case Redirect.ProcSubIn(fd, commands)          => Redirect.ProcSubIn(fd, andOr(commands))
+    case Redirect.ProcSubOut(fd, commands)         => Redirect.ProcSubOut(fd, andOr(commands))
 
   private def item(arg: ArgItem): ArgItem = arg match
-    case ArgItem.Single(value) => ArgItem.Single(word(value))
-    case ArgItem.AllPositional => arg
+    case ArgItem.Single(value)         => ArgItem.Single(word(value))
+    case ArgItem.AllPositional         => arg
+    case ArgItem.AllArray(name, scope) => named(name, scope)(ArgItem.AllArray(_, _))
 
   private def cond(c: Cond): Cond = c match
-    case Cond.FileTest(flag, path)    => Cond.FileTest(flag, word(path))
-    case Cond.StrTest(flag, value)    => Cond.StrTest(flag, word(value))
-    case Cond.StrCmp(left, eq, right) => Cond.StrCmp(word(left), eq, word(right))
-    case Cond.NumCmp(left, op, right) => Cond.NumCmp(word(left), op, word(right))
-    case Cond.Succeeds(commands)      => Cond.Succeeds(andOr(commands))
-    case Cond.Not(inner)              => Cond.Not(cond(inner))
-    case Cond.And(left, right)        => Cond.And(cond(left), cond(right))
-    case Cond.Or(left, right)         => Cond.Or(cond(left), cond(right))
+    case Cond.FileTest(flag, path)         => Cond.FileTest(flag, word(path))
+    case Cond.StrTest(flag, value)         => Cond.StrTest(flag, word(value))
+    case Cond.StrCmp(left, eq, right)      => Cond.StrCmp(word(left), eq, word(right))
+    case Cond.NumCmp(left, op, right)      => Cond.NumCmp(word(left), op, word(right))
+    case Cond.BashGlobMatch(value, p)      => Cond.BashGlobMatch(word(value), p)
+    case Cond.BashRegexMatch(value, regex) => Cond.BashRegexMatch(word(value), parameterOf(regex))
+    case Cond.Succeeds(commands)           => Cond.Succeeds(andOr(commands))
+    case Cond.Not(inner)                   => Cond.Not(cond(inner))
+    case Cond.And(left, right)             => Cond.And(cond(left), cond(right))
+    case Cond.Or(left, right)              => Cond.Or(cond(left), cond(right))
 
   private def word(value: Word): Word = Word(value.parts.map(part))
 
   private def part(p: WordPart): WordPart = p match
-    case WordPart.Lit(_)                     => p
-    case name: WordPart.FnName               => mention(name)
-    case v: WordPart.VarRef                  => varRef(v)
-    case s: WordPart.SpecialParam            => parameter(s)
-    case e: WordPart.ParamExpand             => expansion(e)
-    case WordPart.Capture(commands, anyPipe) => WordPart.Capture(andOr(commands), anyPipe)
-    case WordPart.Arith(expr)                => WordPart.Arith(arithmetic(expr))
+    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.BashSource0 => p
+    case elem: WordPart.ArrayElem                                   => element(elem)
+    case length: WordPart.ArrayLen                                  => arrayLength(length)
+    case name: WordPart.FnName                                      => mention(name)
+    case v: WordPart.VarRef                                         => varRef(v)
+    case s: WordPart.SpecialParam                                   => parameter(s)
+    case e: WordPart.ParamExpand                                    => expansion(e)
+    case WordPart.Capture(commands, status)                         => WordPart.Capture(andOr(commands), status)
+    case WordPart.Arith(expr)                                       => WordPart.Arith(arithmetic(expr))
 
   private def varRef(v: WordPart.VarRef): WordPart.VarRef = v.ownerScopeId match
     case None        => v
@@ -125,21 +138,32 @@ private[emitsh] abstract class Rewrite:
   private def parameter(s: WordPart.SpecialParam): WordPart.SpecialParam =
     new WordPart.SpecialParam(s.symbol, s.ownerScopeId.map(owner))
 
-  private def expansion(e: WordPart.ParamExpand): WordPart.ParamExpand =
-    val target: WordPart.VarRef | WordPart.SpecialParam = e.target match
+  private def element(e: WordPart.ArrayElem): WordPart.ArrayElem =
+    named(e.name, e.ownerScopeId)(new WordPart.ArrayElem(_, _, arithmetic(e.index)))
+
+  private def arrayLength(l: WordPart.ArrayLen): WordPart.ArrayLen =
+    named(l.name, l.ownerScopeId)(new WordPart.ArrayLen(_, _))
+
+  private def parameterOf(p: WordPart.VarRef | WordPart.SpecialParam): WordPart.VarRef | WordPart.SpecialParam =
+    p match
       case v: WordPart.VarRef       => varRef(v)
       case s: WordPart.SpecialParam => parameter(s)
+
+  private def expansion(e: WordPart.ParamExpand): WordPart.ParamExpand =
     val op = e.op match
       case ParamOp.Default(colon, value)           => ParamOp.Default(colon, word(value))
       case ParamOp.Alt(value)                      => ParamOp.Alt(word(value))
       case ParamOp.OrFail(message)                 => ParamOp.OrFail(word(message))
       case ParamOp.AssignDefault(value)            => ParamOp.AssignDefault(word(value))
       case ParamOp.Strip(_, _, _) | ParamOp.Length => e.op
-    new WordPart.ParamExpand(target, op)
+    new WordPart.ParamExpand(parameterOf(e.target), op)
 
   private def arithmetic(expr: ArithExpr): ArithExpr = expr match
     case ArithExpr.Lit(_)                   => expr
     case ArithExpr.VarRef(name, scope)      => named(name, scope)(ArithExpr.VarRef(_, _))
     case ArithExpr.SpecialParam(symbol, of) => ArithExpr.SpecialParam(symbol, of.map(owner))
-    case ArithExpr.Expand(part)             => ArithExpr.Expand(expansion(part))
-    case ArithExpr.BinOp(left, op, right)   => ArithExpr.BinOp(arithmetic(left), op, arithmetic(right))
+    case ArithExpr.Expand(part)             => ArithExpr.Expand(part match
+        case e: WordPart.ParamExpand => expansion(e)
+        case e: WordPart.ArrayElem   => element(e)
+        case l: WordPart.ArrayLen    => arrayLength(l))
+    case ArithExpr.BinOp(left, op, right) => ArithExpr.BinOp(arithmetic(left), op, arithmetic(right))

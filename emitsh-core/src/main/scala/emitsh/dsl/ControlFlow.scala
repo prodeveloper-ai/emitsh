@@ -61,10 +61,13 @@ def loopUntil[T <: ShellTarget, C <: Capability](cond: => Cond, redirects: Redir
   */
 private def checkLoopCondition(cond: Cond, goesOnIf: Boolean): Unit =
   import Ast.Cond.{And, Not, Or, Succeeds}
-  import Ast.Redirect.{FromFile, HereDoc}
+  import Ast.Fd.Stdin
+  import Ast.Redirect.{FromFile, HereDoc, HereString, ProcSubIn}
   def reopens(commands: Ast.AndOr): Boolean = Ast.Tree.all(List(commands)).exists:
     case read: Ast.Pipeline.ReadInto =>
-      read.redirects.exists { case FromFile(Ast.Fd.Stdin, _) | HereDoc(Ast.Fd.Stdin, _, _) => true; case _ => false }
+      read.redirects.exists:
+        case FromFile(Stdin, _) | HereDoc(Stdin, _, _) | HereString(Stdin, _) | ProcSubIn(Stdin, _) => true
+        case _                                                                                      => false
     case _ => false
   // Whether such a read that succeeds can make the condition what it takes for another turn.
   def repeats(asked: Ast.Cond, wanted: Boolean): Boolean = asked match

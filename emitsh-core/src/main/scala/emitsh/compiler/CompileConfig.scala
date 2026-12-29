@@ -10,6 +10,11 @@ final case class ProtectiveOptions(
     nounset: Boolean = true,
     /** A pipe fails when any of its commands does. None is on for Bash, and off for POSIX, which has no such
       * option.
+      *
+      * A command that still writes when its reader has ended is stopped by a signal, which counts as a failure. So
+      * `succeeds(cmd("seq", 1, 200000) | cmd("grep", "-q", "^5$"))` is "no" although `grep` has found the line, and with less
+      * output it can be "yes". Do not pipe into a program that may stop early, such as `head` or `grep -q`: capture the output first and
+      * give it to the program with `hereString`, let `sed` read to the end, or write `capture(...).unsafeLastStatus`.
       */
     pipefail: Option[Boolean] = None,
 ):

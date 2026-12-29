@@ -317,8 +317,8 @@ final class ArrayVar[A <: Str] private[emitsh] (
   def apply(index: NumArg)(using Builder[Bash32, Capability]): Expr[A] = ...
   def length(using Builder[Bash32, Capability]): Expr[Num] = ...
   def all(using Builder[Bash32, Capability]): Spread[A] = ...
-  def append(items: (Expr[A] | Spread[A])*)(using Builder[Bash32, Capability]): Unit = ...
-  def update(index: NumArg, value: Expr[A])(using Builder[Bash32, Capability]): Unit = ...
+  def append[V](items: V*)(using Elements[V, A], Builder[Bash32, Capability]): Unit = ... // Expr, Spread, literals
+  def update[V](index: NumArg, value: V)(using WordOf[V, A], Builder[Bash32, Capability]): Unit = ...
 
 // Multi-word expansion ("$@", "${arr[@]}") - NOT a subtype of Expr[A]! (SR-11)
 sealed trait Spread[+A <: Str]
@@ -397,7 +397,7 @@ sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
   def hereDoc(hd: HereDoc): SingleCmd[A]                    // <<'EOF' / <<EOF preserves A
   def hereString(s: Arg)(using Builder[Bash32, Capability]): SingleCmd[A] // <<< (FR-20)
   def stdinFromProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SingleCmd[A] // < <(p)
-  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd // > >(p)
+  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): MergedCmd    // > >(p); what p prints comes out here
 
 // FD 1 already redirected away from caller stdout: trailing 2>&1 (>file 2>&1) stays Silent.
 final class SilencedCmd private[emitsh] (
@@ -414,7 +414,7 @@ final class SilencedCmd private[emitsh] (
   def hereDoc(hd: HereDoc): SilencedCmd
   def hereString(s: Arg)(using Builder[Bash32, Capability]): SilencedCmd
   def stdinFromProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd
-  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): SilencedCmd
+  def stdoutToProcess(p: AndOr[?])(using Builder[Bash32, Capability]): MergedCmd
 
 // FD 2 or a custom FD may alias caller stdout (2>&1): later >file stays Str, never Silent.
 final class MergedCmd private[emitsh] (
@@ -502,10 +502,10 @@ enum WordPart:
   case VarRef(name: String, ownerScopeId: Option[ScopeId])    // Some = local Var, None = EnvVar
   case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId]) // "0", "1".., "#", "$"; Some = typed param of that ShFn
   case ParamExpand(target: VarRef | SpecialParam, op: ParamOp) // FR-2/FR-4 (${v:-w}, ${1:-w}, ${#v})
-  case ArrayElem(name: String, ownerScopeId: ScopeId, idx: Word) // Bash 3.2+ ${arr[i]}
+  case ArrayElem(name: String, ownerScopeId: ScopeId, index: ArithExpr) // Bash 3.2+ ${arr[i]}; Bash runs the commands in a text index
   case ArrayLen(name: String, ownerScopeId: ScopeId)             // Bash 3.2+ ${#arr[@]}
   case BashSource0                                               // Bash 3.2+ ${BASH_SOURCE[0]}
-  case Capture(andOr: AndOr, anyPipe: Boolean)                // $(...); anyPipe: the author accepts ES023
+  case Capture(andOr: AndOr, status: PipeStatus)              // $(...); Every, Last (unsafeLastStatus), Unasked (unsafeInline)
   case Arith(expr: ArithExpr)                                 // $((...))
   case FnName(fn: FnDef)                                      // ShFn.name: a text that links the function
   case RawExpr(snippet: String)                               // IR-3 opt-out
@@ -527,7 +527,7 @@ enum Redirect:
   case Dup(from: Fd, to: Fd, isInput: Boolean = false)        // >& or <& (FR-8)
   case Close(fd: Fd)
   case HereDoc(fd: Fd, delimiter: String, body: Either[String, Word])
-  case HereString(word: Word)                                 // Bash 3.2+ <<<
+  case HereString(fd: Fd, word: Word)                         // Bash 3.2+ <<<
   case ProcSubIn(fd: Fd, andOr: AndOr)                        // Bash 3.2+ < <(...)
   case ProcSubOut(fd: Fd, andOr: AndOr)                       // Bash 3.2+ > >(...)
 
@@ -566,8 +566,8 @@ enum Cond:
   case StrCmp(left: Word, eq: Boolean, right: Word)           // = / !=
   case NumCmp(left: Word, op: NumOp, right: Word)             // -eq, -ne, -lt, -le, -gt, -ge
   case Succeeds(andOr: AndOr)
-  case BashGlobMatch(lhs: Word, pattern: String, negated: Boolean)  // [[ "$a" == pat ]]
-  case BashRegexMatch(lhs: Word, regex: WordPart.VarRef | Int, negated: Boolean) // [[ "$a" =~ $re ]]
+  case BashGlobMatch(value: Word, pattern: CasePattern)       // [[ "$a" == pat ]]; Not renders !=
+  case BashRegexMatch(value: Word, regex: WordPart.VarRef | WordPart.SpecialParam) // [[ "$a" =~ $re ]]
   case Not(inner: Cond)
   case And(left: Cond, right: Cond)
   case Or(left: Cond, right: Cond)
@@ -582,22 +582,22 @@ enum AssignRhs:
 
 enum Stmt:
   case Run(andOr: AndOr)
-  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isNumber: Boolean, isLocalDecl: Boolean)
+  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isNumber: Boolean)
   case Reassign(name: String, ownerScopeId: Option[ScopeId], value: AssignRhs) // None = EnvVar
-  case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean, isLocalDecl: Boolean) // name=$? (FR-2)
-  case ArrayDecl(name: String, scopeId: ScopeId, elems: List[ArgItem], isLocalDecl: Boolean)
-  case ArrayAppend(name: String, ownerScopeId: ScopeId, elems: List[ArgItem])
-  case ArraySet(name: String, ownerScopeId: ScopeId, idx: Word, value: Word)
+  case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean) // name=$? (FR-2)
+  case ArrayDecl(name: String, scopeId: ScopeId, items: List[ArgItem], isNumber: Boolean)
+  case ArrayAppend(name: String, ownerScopeId: ScopeId, items: List[ArgItem])
+  case ArraySet(name: String, ownerScopeId: ScopeId, index: ArithExpr, value: Word)
   case ExportVar(name: String, ownerScopeId: Option[ScopeId]) // Always split from assignment (FR-16)
   case UnsetEnv(name: String)                                 // Restricted to EnvVar (FR-16)
   case If(branches: List[(Cond, List[Stmt])], elseBody: List[Stmt], redirects: List[Redirect])
   case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
   case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
-  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isNumber: Boolean, isLocalDecl: Boolean = false)
+  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isNumber: Boolean)
   case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
   case Subshell(body: List[Stmt], redirects: List[Redirect])
   case Group(body: List[Stmt], redirects: List[Redirect])
-  case Background(andOr: AndOr, pidVar: String, scopeId: ScopeId, isLocalDecl: Boolean = false) // FR-14 & FR-2 safe $!
+  case Background(andOr: AndOr, pidVar: String, scopeId: ScopeId) // FR-14 & FR-2 safe $!
   case Wait(pids: List[Word])
   case Shift(count: Option[Word])
   case SetPositional(args: List[ArgItem])                     // set -- ... (FR-13)
@@ -832,6 +832,7 @@ type would report the overloads in place of the reason.
   status, and the variable holds the line. When the input cannot be read at all,
   Bash prints an error and keeps the old text, so a loop whose body closes its own
   input does not end there.
+  `defineReadNul` and `whileReadNul` take a last record without a NUL in the same way.
 
 - `Capture[A].unsafeInline: Expr[A]` opts out of `SR-7` to embed `$(...)` inside
   a word, argument, or nested capture; the output stays quoted and
@@ -1029,7 +1030,7 @@ CompilationUnit[T, C] + CompileConfig
   │
   ▼  Stage 2: Hygiene, Trap Synthesis & DCE Planning (transform.scala)
      - POSIX.1-2017 fns (even inside Bash scripts): prefix locals as _${fnName}_${varName} (AR-4)
-     - Bash 3.2+ fns: mark Assign, ArrayDecl, ForIn, and Background locals for split `local` (FR-22)
+     - Bash 3.2+ fns: keep the names; Stage 4 splits `local` for them (FR-22)
      - List the TempDir nodes in the order in which the script makes the folders (AR-8);
        Stage 4 writes the cleanup and its traps from that list (Startup.scala)
      - Identify unused side-effect-free Assigns with zero reads or writes
@@ -1052,8 +1053,6 @@ CompilationUnit[T, C] + CompileConfig
 ### 7.2 Stage 2 Details: Hygiene & Trap Composition (`AR-4`, `AR-8`, `FR-28`)
 
 1. **Variable Hygiene (`AR-4`):**
-   - Until Stage 2 can split `local` (next point), every `FnDef` is treated as a
-     POSIX one: without `local`, a clean name would overwrite the variable of a caller.
    - Every `FnDef` with `targetId == Posix2017` (including POSIX library
      functions imported into a `Bash 3.2+` script) rewrites every
      `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
@@ -1062,13 +1061,22 @@ CompilationUnit[T, C] + CompileConfig
      to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
      so hygiene never exports a mangled `_fn_VAR` name.
-   - Every `FnDef` with `targetId == Bash32` retains clean local names and sets
-     `isLocalDecl = true` on `Assign`, `ArrayDecl`, `ForIn`, and `Background`; Stage 4 emits `local v` (or `local -a arr`) on
-     its own line before each statement (never `local v=$(cmd)`, guaranteeing
-     `FR-22` / SC2155 safety). `SaveLastStatus` with `isDecl = true` also gets
-     `isLocalDecl = true`, and renders as `local v=$?` on one line, because a
-     `local v` before it would set `$?` to `0` (`FR-22`). `ReadInto` carries no `isLocalDecl` because
-     `defineRead*` and `whileRead*` declare via a preceding `Assign`.
+   - Every `FnDef` with `targetId == Bash32` retains clean local names. That its
+     variables are local is a property of the function (`Transform.hasLocal`) and no
+     flag of each statement, so no statement can lack it. Stage 4 emits `local v` (or
+     `local -a arr`) on its own line before each `Assign`, `ArrayDecl`, `ForIn`,
+     `Background`, and `TempDir` (never `local v=$(cmd)`, guaranteeing `FR-22` /
+     SC2155 safety). `SaveLastStatus` with `isDecl = true` renders as `local v=$?` on
+     one line, because a `local v` before it would set `$?` to `0` (`FR-22`).
+     The `local i` of a `ForIn` whose body starts with `$?` stands at the start of the
+     function for the same reason. A function that also begins with the status of the
+     command before its call is refused then (`SplitLocalViolation`): that `local` would
+     lose it.
+     `ReadInto` declares nothing, because `defineRead*` and `whileRead*` declare via a
+     preceding `Assign`.
+   - Bash looks for a name in the running function, then in its callers. A local
+     that a called function, a trap, or a program that gets an exported variable
+     would find in place of the one meant is refused in Stage 3 (`HygieneCollision`).
    - `AssignRhs.ParseNumRhs` participates in both passes: POSIX.1-2017 functions
      prefix the target variable and any owned `VarRef` inside `source` and
      `onInvalid`, and Bash 3.2+ functions emit `local v` before the assignment of
@@ -1095,14 +1103,20 @@ CompilationUnit[T, C] + CompileConfig
        `trap '' HUP INT TERM`: a second signal cannot stop it half way, nor run it
        twice, so it needs no flag. (Without this `bash 3.2.57` leaves the folder.)
        If the script changes `PATH`, the cleanup first gives it back the value from
-       the start, or it might not find `rm`.
+       the start, or it might not find `rm`. A script that makes `PATH` readonly is
+       refused beside a `TempDir` (`TrapConflict`).
      - On `Bash 3.2+`: initialize `_emitsh_tmpdirs=()`, append each created
-       dir via `_emitsh_tmpdirs+=("$var")`, and iterate in `_emitsh_cleanup()` from
-       `i=${#_emitsh_tmpdirs[@]}` while `[ "$i" -gt 0 ]`, because
+       dir via `_emitsh_tmpdirs+=("$(mktemp -d ...)")`, so that no signal finds a
+       folder that is not in the list, take the last element for the variable of the
+       author, and iterate in `_emitsh_cleanup()` from
+       `_emitsh_i=${#_emitsh_tmpdirs[@]}` while `[ "$_emitsh_i" -gt 0 ]` (a clean `i`
+       could be readonly in the script, and `local i` would then fail), because
        `${#_emitsh_tmpdirs[@]}` evaluates to `0` safely under `set -u` on Bash
        3.2 through 5.2 (never `[ -n "${arr[@]+x}" ]`, where an empty array
-       expands to zero words and leaves `[ -n ]`, which evaluates to true). Until
-       then a `Bash 3.2+` script gets the POSIX form, with its limits.
+       expands to zero words and leaves `[ -n ]`, which evaluates to true). Folders
+       can then be made in loops and in functions, but not in a trap
+       (`RepeatedPosixTempDir`): it can run between the append and the line that
+       takes the last element.
      - Register four traps so that `HUP`/`INT`/`TERM` exit with status
        129/130/143, run cleanup once, and never resume script execution across
        `dash`, `busybox ash`, and `bash 3.2.57` (per POSIX, a signal sent only to
@@ -1170,9 +1184,10 @@ CompilationUnit[T, C] + CompileConfig
      `ReadInto`, or a plain `wait` or `read` (`TrapConflict`). While the shell waits
      for a program, a capture, a pipe or a subshell, nothing is lost.
    - A trap in a function reads its variables by their hygienic names, which are
-     there for the whole script. With the split `local` of `Bash 3.2+` functions
-     (point 1) they end with the call, and the trap can run after it:
-     that step must refuse such a trap, or keep those variables global.
+     there for the whole script. The local variables of a `Bash 3.2+` function end
+     with the call, and the trap can run after it, so there Stage 3 refuses such a
+     trap (`CrossScopeVarLeak`). Keeping those variables global would take from the
+     author what `local` promises.
    - A status inside a trap is always written out, `|| exit "$?"` and
      `|| return "$?"`, in the functions that a trap can call as well: a bare `exit`
      there gives the status from before the trap in every shell, and so does a bare
@@ -1195,7 +1210,8 @@ Stage 3 walks the full linked & transformed AST and checks:
    `Fd.Custom(num)` outside `0..9` emits `InvalidRedirectFd`.
 5. **Recursive `POSIX.1-2017` functions with locals:** detects both direct
    self-recursion and strongly connected mutual recursion cycles where any
-   POSIX function in the cycle declares a local (`CR-3.5`).
+   POSIX function in the cycle declares a local (`CR-3.5`). A `Bash 3.2+` function
+   may: each call has variables of its own.
 6. **Variable & post-hygiene collisions:** a shell knows a variable by its name
    alone, so two `Var`s of one name would let text into a `Var[Num]`
    (`SR-10`). Rejects a second declaration of a name within one script or
@@ -1218,7 +1234,9 @@ Stage 3 walks the full linked & transformed AST and checks:
    may share a name, because every shell keeps the two apart.
    - A local whose name has no small letter or ends in `_proxy` is refused
      (`HygieneCollision`): the shell and other programs know such names, and would
-     see nothing of `_${fnName}_PATH`. The same rule keeps them from DCE.
+     see nothing of `_${fnName}_PATH`. In a `Bash 3.2+` function the split `local PATH`
+     would stand before `PATH=$(...)`, whose programs would not be found. The same rule
+     keeps such names from DCE.
    - A builtin that changes a variable by the name in a literal argument (`read`,
      `unset`, `export`, `getopts`, `printf -v`, `declare`, and their like) is
      refused if that is a local of the function (`HygieneCollision`), whose name in
@@ -1230,6 +1248,16 @@ Stage 3 walks the full linked & transformed AST and checks:
      name of a variable (`SR-10`). `Assign` and `ForIn` record `isNumber` for this,
      found by `TypeMacro.kindOf`, because Scala erases the type; a type that is not
      known there counts as a number.
+   - A builtin that takes the name of a variable (`read`, `mapfile`, `printf -v`,
+     `unset`, `declare`, `[ -v`, and their like) is refused if a part of that
+     name is known only to the running script, or if it has an index that is no plain
+     number (`UncheckedNumRead`): Bash calculates the index of `x[$(id)]`, and runs `id`.
+     `Invocation.risk` finds the other ways of a text into a calculation, which are
+     refused by the same code on every target, because `sh` can be Bash: `let` with more
+     than a constant; `declare -i`, after which each value of the variable is calculated;
+     a value from outside for `declare -a` or `readonly -a`, which Bash reads as code; and
+     a word before another one, or a spread, where `test`, `printf`, or `wait` could take
+     it for `-v` or `-p`.
    - Every check that knows a command by its name asks `ast.Invocation`, which looks
      through `command` and `builtin` with their options and joins the parts of a word.
 7. **Defense-in-depth target, config & split-`local` audit:** in a `POSIX.1-2017`
@@ -1241,7 +1269,15 @@ Stage 3 walks the full linked & transformed AST and checks:
    `FnDef`, any undeclared capability, `ProtectiveOptions(pipefail = Some(true))`,
    or repeated POSIX `TempDir` sites (`RepeatedPosixTempDir`)
    (`PR-3`..`PR-6`). Exempts `RawSh` and `RawExpr` (`IR-3`). Also verifies zero
-   combined `local` + capture assignments exist (`CR-3.7`, `FR-22`).
+   combined `local` + capture assignments exist (`CR-3.7`, `FR-22`): Stage 4 writes
+   none, so what is left to refuse is a `cmd("local", str"x=$(...)")` and its like.
+   - A plain command that the target does not have is refused by the same code, as far
+     as `Invocation.tooNewFor` knows it by its literal words: `local`, `declare`, `let`,
+     `shopt`, and `set -o pipefail` for `POSIX.1-2017`, and `declare -A`, `mapfile`,
+     `test -v`, `wait -n`, and their like for `Bash 3.2+`.
+   - A unit that spreads an array and changes `IFS` is refused by the same code:
+     with an empty `IFS`, Bash 3.2 to 4.3 join all elements of `${a[@]+"${a[@]}"}`
+     into one word, and `"${a[@]}"` alone fails there for an empty array.
 8. **Cross-scope `Var` / `ArrayVar` leakage (`SR-3`):** explicitly designated as
    a Stage 3 static verification check (`REQUIREMENTS.md` Section 3), run on
    pre-DCE statements so dead assignments cannot hide leaks. Verifies that the
@@ -1271,7 +1307,7 @@ Stage 3 walks the full linked & transformed AST and checks:
       name occurs in a text of the script. With `eval`, `.`, `source`, `trap`, or
       `set` in the script, all stay.
 11. **Subshell state-loss guards (`FR-28`, `FR-30`):** rejects `Pipeline.ReadInto`
-    anywhere inside `Pipeline.Pipe`, `Capture`, or `Background` (`ReadInPipeline`,
+    anywhere inside `Pipeline.Pipe`, `Capture`, `Background`, `ProcSubIn`, or `ProcSubOut` (`ReadInPipeline`,
     because these run in subshells and discard the assignment in the current
     shell; redirect
     `whileRead*` with `< file` or `< <(...)` instead), and rejects
@@ -1306,7 +1342,7 @@ Stage 3 walks the full linked & transformed AST and checks:
     pipe has the status of its last command, so in `d=$(cat f | tr a b) || exit 9`
     the fallback never runs when `cat` fails. Rejects every `Pipe` in the list of a
     `WordPart.Capture` if a command before its last one can fail
-    (`HiddenPipeFailure`), unless the capture has `anyPipe`. What cannot fail is
+    (`HiddenPipeFailure`), unless the author has accepted that (`PipeStatus.Last` or `Unasked`). What cannot fail is
     `true`, and a `printf` whose format takes every value for a text, without a
     redirection and without a value at which the shell can stop: a parameter that
     may not be set, `${name:?...}`, or a division. So
@@ -1317,6 +1353,22 @@ Stage 3 walks the full linked & transformed AST and checks:
     status is an answer, but what it printed before a failure is in the value. A
     `Library` never counts on
     `pipefail`, which is an option of its caller.
+    - With `PipeStatus.Last` in Bash, Stage 4 writes `$(set +o pipefail; a | b)`, or
+      `pipefail` would make the failure of `a` count. The functions that the capture
+      calls run without `pipefail` as well, so a pipe in a capture or a process
+      substitution of theirs is checked as in a unit without it.
+      `Unasked` keeps `pipefail`: where the status counts all the same, as in
+      `x=$(...)`, a failure is better heard than hidden.
+    - A pipe whose reader ends first fails under `pipefail` by the signal PIPE, with
+      status 141 (`docs/refusals.md`). No rendering repairs that for a condition: to
+      take 141 for a success would hide a command that ends so by itself, and where the
+      caller ignores PIPE the writer fails with a status of its own choice.
+    - Bash forgets the status of a process substitution, also under `pipefail`. So
+      the list in a `ProcSubIn` or `ProcSubOut` has to end in `|| handler`, unless
+      nothing in it can fail (`HiddenPipeFailure`). A handler is not reached if the
+      copy of the shell ends before it: at a value that is not set, an `exit`, or an
+      `exec`, also in a function that the list calls. These are refused unless the
+      handler is `true`, with which the author accepts any end.
 
 Checks 6, 8, 9, and 12 share one walk (`compiler/Statements.scala`) that follows the
 statements in the order in which the shell reaches them. Its `State` holds the
@@ -1373,13 +1425,15 @@ Key Stage 4 rendering invariants (`CR-6`):
 - **Assignment RHS Optimization:** Lone `VarRef`, `SpecialParam`, `Capture`, or
   `Arith` omits redundant outer quotes (`baseDir=$(...)`).
 - **Environment of Special Builtins (`FR-6`):** `NAME=value` before a POSIX special
-  builtin, `source`, or `local` renders `NAME=value command eval ...`, because
+  builtin or `source` renders `NAME=value command eval ...`, because
   `dash`, `busybox`, or `bash --posix` would keep the value for the rest of the
   script. `command` takes that effect away in all pinned shells.
 - **Zero-Arg `set -u` Safety:** `AllPositional` renders `"$@"` (`FR-2`), which every
   pinned shell takes without arguments, and which keeps them apart whatever `IFS`
   is: `bash 3.2.57` joins those of `${1+"$@"}` into one when `IFS` is empty;
   `AllArray(a)` renders `${a[@]+"${a[@]}"}` (`FR-18`).
+  An element in arithmetic keeps its braces, `$((${a[i]} + 1))`: Bash counts a missing
+  `a[i]` as 0 in silence, and stops at a missing `${a[i]}` under `set -u`.
 - **Bash `[[ ... ]]` Quoting & Grouping (`FR-19`):** Glob RHS keeps globs
   active (including POSIX `[[:...:]]` classes) while quoting other
   metacharacters; regex `=~` accepts only a `ParamRef[Str]` and emits it

@@ -4,26 +4,91 @@ import java.nio.file.{Files, Path as File}
 import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.{run as sh, *}
-import emitsh.test.{ExecResult, Shell, ShellMatrix, ShRunner, SignalTo, TempDir}
+import emitsh.bash32.*
+import emitsh.test.{ExecResult, HostAssert, Shell, ShellMatrix, ShRunner, SignalTo, TempDir}
+
+/** The same scripts written for Bash, where the cleanup keeps the folders in an array. */
+class BashTrapExecutionSuite extends TrapExecutionSuite:
+  override protected def target: Target[? <: Posix2017, Capability] = Target.Bash32
+  override protected def shells: List[Shell]                        = ShellMatrix.forTier(target.targetId.headerId)
+
+  private val B    = Target.Bash32.withCaps(Caps.mktemp)
+  private val make = B.shFn1[Num, Silent]("make"): number =>
+    val dir = mktempDir("a")
+    sh(cmd("touch", dir / number))
+    when(number === 9)(returnCode(9))
+
+  /** Folders from a loop, from a function that is called often, and from one that a condition calls, also after a cd. */
+  private def many(end: Builder[Bash32, Mktemp] ?=> Unit): Script[?, ?] = B.script:
+    val made = defineArray[Path]("made")
+    forEach("i", 1, 2, 3): i =>
+      val dir = mktempDir("b")
+      made.append(dir)
+      sh(cmd("touch", dir / i))
+      sh(make(i))
+    sh(cd(path("/")))
+    when(!succeeds(make(9)))(sh(echo("no")))
+    forEach("dir", made.all)(dir => when(!isDir(dir))(exit(8)))
+    end
+
+  inContainers("AR-8, FR-28: folders from loops, and from functions that are called often, are all removed"): shell =>
+    for name <- List("tmp", "a b", "two\nlines\n", "$(id)", "[a]") do
+      assert(leavesNothing(many(()), shell, name) == ExecResult(0, "no\n", ""), name)
+      assert(leavesNothing(many(exit(7)), shell, name) == ExecResult(7, "no\n", ""), name)
+
+  inContainers("AR-8, FR-28: a signal ends a script with many folders, wherever it waits"): shell =>
+    val lasts  = cmd("sh", "-c", "echo ready >&2; exec sleep 20")
+    val places = List[(String, Builder[Bash32, Mktemp] ?=> Unit)](
+      "a program"              -> sh(lasts),
+      "a process substitution" -> whileReadNul("x", procSubIn(lasts || trueCmd))(_ => ()),
+      "a loop"                 -> forEach("j", 1) { _ => mktempDir("late"); sh(lasts) },
+    )
+    for (place, body) <- places; (signal, status) <- List(Signal.INT -> 130, Signal.TERM -> 143, Signal.HUP -> 129) do
+      TempDir("emitsh traps") { root =>
+        val result = ShRunner.runWhile(many(body), shell, env = Map("TMPDIR" -> root.toString)): running =>
+          running.awaitOutput("ready")
+          assert(left(root).size >= 7, place)
+          running.send(signal, SignalTo.Group)
+        assert(result.exitCode == status && left(root) == Set.empty, (place, signal, result))
+      }
+
+  inContainers("AR-8: the folder that was made last goes first, whatever IFS is"): shell =>
+    TempDir("emitsh traps") { root =>
+      val script = B.script:
+        forEach("i", 1, 2)(_ => { mktempDir("b"); () })
+        mktempDir("a")
+        define("IFS", "0123456789")
+      val stubs  = Map("rm" -> "/bin/rm \"$@\"")
+      val result = ShRunner.runScript(script, shell, env = Map("TMPDIR" -> root.toString), stubs = stubs)
+      val names  = result.stubInvocations.map(call => File.of(call.args(2)).getFileName.toString.take(1))
+      assert(result.exitCode == 0 && names == List("a", "b", "b") && left(root) == Set.empty, result)
+    }
 
 /** Traps and temporary folders in every shell: what is removed, what is left alone, and with which status the script ends. */
 class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
   import TrapExecutionSuite.*
 
+  // Methods, because the tests are registered before a value of a subclass is there.
+  protected def target: Target[? <: Posix2017, Capability] = Target.Posix2017
+  protected def shells: List[Shell]                        = ShellMatrix.shells
+
+  private def posix(body: Builder[Posix2017, Capability] ?=> Unit): Script[?, ?] = target.script(body)
+  private def tmps(body: Body): Script[?, ?] = target.withCaps(Caps.mktemp).script(body)
+
   private def inEveryShell(name: String)(check: Shell => Unit): Unit =
-    for shell <- ShellMatrix.shells do test(s"$name (${shell.id})")(check(shell))
+    for shell <- shells do test(s"$name (${shell.id})")(check(shell))
 
   /** Where something wrong could be removed, or a signal goes to a group. */
-  private def inContainers(name: String)(check: Shell => Unit): Unit =
-    for shell <- ShellMatrix.shells do
+  protected def inContainers(name: String)(check: Shell => Unit): Unit =
+    for shell <- shells do
       test(s"$name (${shell.id})"):
         assume(shell.container.isDefined, "this runs only in the containers of ci/run-matrix.sh")
         check(shell)
 
-  private def left(dir: File): Set[String] = dir.toFile.list.toSet
+  protected def left(dir: File): Set[String] = dir.toFile.list.toSet
 
   /** Runs the script with a TMPDIR that has things of others in it, and asserts that exactly those are there afterwards. */
-  private def leavesNothing(
+  protected def leavesNothing(
       script: Script[?, ?],
       shell: Shell,
       name: String = "tmp",
@@ -45,7 +110,7 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
 
   inContainers("FR-28: the folder is made in TMPDIR and removed, whatever TMPDIR is called"): shell =>
     for name <- hostileNames do
-      val result = leavesNothing(twoFolders, shell, name)
+      val result = leavesNothing(tmps(twoFolders), shell, name)
       assert(result.exitCode == 0 && result.stderr == "", (name, result))
       assert(result.stdout.endsWith("both there\n"), (name, result))
 
@@ -98,8 +163,8 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
 
   inContainers("AR-8: a script keeps its status, however it ends, and removes its folders"): shell =>
     for config <- List(CompileConfig.default, noErrexit) do
-      for (name, script, status) <- ends do
-        val result = leavesNothing(script, shell, config = config)
+      for (name, body, status) <- ends do
+        val result = leavesNothing(tmps { mktempDir("a"); body }, shell, config = config)
         if config == CompileConfig.default || !name.startsWith("set -e") then
           assert(status.fold(result.exitCode != 0)(_ == result.exitCode), (name, config, result))
           assert(!result.stdout.contains("went on"), (name, result))
@@ -160,6 +225,23 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
       assert(left(root) == Set.empty, (place, signal, to))
     }
 
+  inContainers("AR-8: a name that the script has made readonly does not stop the cleanup"): shell =>
+    val locks: Body = for name <- List("i", "n", "dir", "status", "TMPDIR") do sh(cmd("readonly", s"$name"))
+    assert(leavesNothing(tmps { locks; mktempDir("a"); mktempDir("b") }, shell) == ExecResult(0, "", ""))
+    assert(leavesNothing(tmps { sh(cmd("readonly", "i=0")); mktempDir("a"); exit(7) }, shell) == ExecResult(7, "", ""))
+
+  inContainers("AR-8: the shell that has started the script sees that a signal has ended it"): shell =>
+    TempDir("emitsh traps") { root =>
+      val script = HostAssert.assertCompiles(tmps { mktempDir("a"); raise("TERM"); sh(say("went on")) })
+      val file   = Files.writeString(root.resolve("script.sh"), script)
+      // A shell says so of a program that a signal has ended, and says nothing of one that has status 143 by itself.
+      val outer  = Files.writeString(root.resolve("outer.sh"), "$PROGRAM \"$FILE\"\necho \"status $?\"\n")
+      val env    = Map("PROGRAM" -> shell.program.mkString(" "), "FILE" -> file.toString, "TMPDIR" -> root.toString)
+      val result = ShRunner.runFile(outer.toString, shell, root, Nil, env)
+      assert(result.stdout == "status 143\n" && result.stderr.contains("Terminated"), result)
+      assert(left(root) == Set("script.sh", "outer.sh"))
+    }
+
   inContainers("AR-8: a second signal does not stop the cleanup, nor change the status"): shell =>
     for (first, status) <- List(Some(Signal.INT) -> 130, None -> 7) do
       TempDir("emitsh traps") { root =>
@@ -179,6 +261,24 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
             val _ = Files.writeString(gate, "")
         assert(result.exitCode == status && result.stubInvocations.size == 1, result)
         assert(left(tmp) == Set.empty)
+      }
+
+  inContainers("AR-8: one signal that comes in the cleanup before it ignores signals leaves nothing"): shell =>
+    val start = "_emitsh_cleanup() {\n"
+    for
+      (signal, status) <- List(Signal.INT -> 130, Signal.TERM -> 143, Signal.HUP -> 129)
+      ending           <- List[Body](exit(0), exit(7), sh(say(envVar[Str]("NOT_THERE"))), raise("TERM"))
+    do
+      TempDir("emitsh traps") { root =>
+        val shown = HostAssert.assertCompiles(tmps { mktempDir("a"); mktempDir("b"); ending })
+        assert(shown.sliding(start.length).count(_ == start) == 1, shown)
+        // Another process cannot hit this moment for sure, so the shell sends the signal to itself, once.
+        val late   = s"  [ -n \"$${late-}\" ] || { late=1; kill -s $signal \"$$$$\"; }\n"
+        val file   = Files.writeString(root.resolve("script.sh"), shown.replace(start, start + late))
+        val tmp    = Files.createDirectory(root.resolve("tmp"))
+        val result = ShRunner.runFile(file.toString, shell, root, env = Map("TMPDIR" -> tmp.toString))
+        assert(result.exitCode == status, (signal, result))
+        assert(left(tmp) == Set.empty, (signal, result))
       }
 
   inContainers("FR-15: QUIT can have a trap beside a temporary folder, and its exit removes the folder"): shell =>
@@ -378,8 +478,6 @@ object TrapExecutionSuite:
   type Body = Builder[Posix2017, Mktemp] ?=> Unit
   private val P         = Target.Posix2017
   private val noErrexit = CompileConfig(protectiveOptions = ProtectiveOptions(errexit = false))
-  private def posix                                       = P.script
-  private def tmps(body: Body): Script[Posix2017, Mktemp] = P.withCaps(Caps.mktemp).script(body)
 
   private def say(text: Arg)                                                    = printf("%s\n", text)
   private def show(texts: Arg*)                                                 = printf("<%s>\n", texts*)
@@ -390,7 +488,7 @@ object TrapExecutionSuite:
   private val hostileNames =
     List("a b", "it's \"q\"", "two\nlines\n", "$HOME `id` $(id)", "-rf", "*", "a.??????", "\\n\\", "~", "; ls", "[a]")
 
-  private def twoFolders = tmps:
+  private def twoFolders: Body =
     val a = mktempDir("a")
     val b = mktempDir("b")
     sh(cmd("touch", a / "-x", b / ".hidden"))
@@ -399,9 +497,8 @@ object TrapExecutionSuite:
     when(isDir(a / "deep") && isDir(b))(sh(say("both there")))
 
   /** Every way for a script to end, and its status, or None where the shells give different ones that are not 0. */
-  private def ends: List[(String, Script[Posix2017, Mktemp], Option[Int])] =
-    def ending(name: String, status: Option[Int])(body: Body) =
-      (name, tmps { mktempDir("a"); body }, status)
+  private def ends: List[(String, Body, Option[Int])] =
+    def ending(name: String, status: Option[Int])(body: Body): (String, Body, Option[Int]) = (name, body, status)
     val stops = P.shFn0[Silent]("stops")(exit(6))
     List(
       ending("the last line", Some(0))(sh(trueCmd)),

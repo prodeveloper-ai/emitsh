@@ -61,7 +61,7 @@ object Redirect:
   /** `3<<EOF` */
   def hereDoc(fd: Int, text: HereDoc): RedirectSpec = new RedirectSpec(text.on(descriptor(fd)))
 
-  private def descriptor(fd: Int): Fd = fd match
+  private[emitsh] def descriptor(fd: Int): Fd = fd match
     case 0     => Fd.Stdin
     case 1     => Fd.Stdout
     case 2     => Fd.Stderr

@@ -45,7 +45,7 @@ val argCount: Expr[Num] = special("#")
   */
 inline def lastStatus: Expr[Num] = scala.compiletime.error(
   "$? is no value that can be kept: every command overwrites it. Save it with a statement, right after the command: " +
-    "val status = defineLastStatus(\"status\"), or saveLastStatus(status) for a variable that is there already (FR-2)."
+    "val status = defineLastStatus(\"status\"), or saveLastStatus(status) for a variable that is there already."
 )
 
 /** `$$`: the process id of the shell that runs the script, also inside a capture or a pipe. */
@@ -109,7 +109,7 @@ def parseNum(value: Expr[Str] | Capture[Str], trim: Boolean = false): NumCheck =
   */
 def capture[A <: Str](commands: AndOr[A]): Capture[A] =
   HereDoc.checkCaptured(commands.ast)
-  new Capture(commands.ast, anyPipe = false)
+  new Capture(commands.ast, Ast.PipeStatus.Every)
 
 /** A pattern as the shell knows it: `*` is any text, `?` any character, `[abc]` or `[a-z]` one of these, and `[!abc]` any
   * other. Every other character stands for itself, a backslash too. What a range such as `[a-z]` holds depends on the locale;
@@ -149,14 +149,4 @@ def checkedDivision(left: NumArg, op: "/" | "%", right: Checked[LiteralMacro.Div
   arithmetic(left, op, right.proven)
 
 private def arithmetic(left: NumArg, op: String, right: NumArg): Expr[Num] =
-  new WordExpr(Ast.Word(WordPart.Arith(ArithExpr.BinOp(operand(left), op, operand(right)))))
-
-private def operand(value: NumArg): ArithExpr =
-  wordOf(value).parts match
-    case List(WordPart.Lit(text))                   => ArithExpr.Lit(text)
-    case List(WordPart.VarRef(name, Some(owner)))   => ArithExpr.VarRef(name, owner)
-    case List(WordPart.SpecialParam(symbol, owner)) => ArithExpr.SpecialParam(symbol, owner)
-    case List(WordPart.Arith(expr))                 => expr
-    case List(part: WordPart.ParamExpand)           => ArithExpr.Expand(part)
-    // Text from outside, captures, and words of several parts are no numbers.
-    case parts => throw IllegalStateException(s"this is no number: $parts")
+  new WordExpr(Ast.Word(WordPart.Arith(ArithExpr.BinOp(arithmeticOf(left), op, arithmeticOf(right)))))

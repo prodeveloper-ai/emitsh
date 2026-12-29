@@ -18,6 +18,9 @@ private[emitsh] object Tree:
     case Stmt.Run(commands)                      => List(commands)
     case Stmt.Assign(_, _, value, _)             => List(value)
     case Stmt.Reassign(_, _, value)              => List(value)
+    case Stmt.ArrayDecl(_, _, items, _)          => items
+    case Stmt.ArrayAppend(_, _, items)           => items
+    case Stmt.ArraySet(_, _, index, value)       => List(index, value)
     case Stmt.SaveLastStatus(_, _, _)            => Nil
     case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) => Nil
     case Stmt.If(branches, elseBody, redirects)  =>
@@ -42,6 +45,8 @@ private[emitsh] object Tree:
     case Cond.StrTest(_, word)                       => List(word)
     case Cond.StrCmp(left, _, right)                 => List(left, right)
     case Cond.NumCmp(left, _, right)                 => List(left, right)
+    case Cond.BashGlobMatch(value, _)                => List(value)
+    case Cond.BashRegexMatch(value, regex)           => List(value, regex)
     case Cond.Succeeds(commands)                     => List(commands)
     case Cond.Not(inner)                             => List(inner)
     case Cond.And(left, right)                       => List(left, right)
@@ -63,14 +68,20 @@ private[emitsh] object Tree:
     case Redirect.Dup(_, _, _) | Redirect.Close(_)   => Nil
     case Redirect.HereDoc(_, _, body)                => body.toOption.toList
     case ArgItem.Single(word)                        => List(word)
+    case Redirect.HereString(_, word)                => List(word)
+    case Redirect.ProcSubIn(_, commands)             => List(commands)
+    case Redirect.ProcSubOut(_, commands)            => List(commands)
     case ArgItem.AllPositional                       => Nil
+    case ArgItem.AllArray(_, _)                      => Nil
     case Word(parts)                                 => parts
     case WordPart.Capture(commands, _)               => List(commands)
     case WordPart.Arith(expr)                        => List(expr)
     case WordPart.ParamExpand(target, op)            =>
       val read: WordPart = target
       read :: operand(op).toList
+    case WordPart.ArrayElem(_, _, index)                                                            => List(index)
     case WordPart.Lit(_) | WordPart.VarRef(_, _) | WordPart.SpecialParam(_, _) | WordPart.FnName(_) => Nil
+    case WordPart.AnsiC(_) | WordPart.ArrayLen(_, _) | WordPart.BashSource0                         => Nil
     case ArithExpr.BinOp(left, _, right)                                                            => List(left, right)
     case ArithExpr.Expand(part)                                                                     => List(part)
     case ArithExpr.Lit(_) | ArithExpr.VarRef(_, _) | ArithExpr.SpecialParam(_, _)                   => Nil
@@ -89,9 +100,10 @@ private[emitsh] object Tree:
     case WordPart.FnName(fn)       => fn
   }.toList
 
-  /** The names of the variables that these statements define as numbers. */
+  /** The names of the variables that these statements define as numbers, and of the arrays of numbers. */
   def numbers(stmts: List[Stmt]): Set[String] = all(stmts).collect {
     case Stmt.Assign(name, _, _, true)      => name
+    case Stmt.ArrayDecl(name, _, _, true)   => name
     case Stmt.SaveLastStatus(name, _, true) => name
     case Stmt.ForIn(name, _, _, _, _, true) => name
     case Stmt.Background(_, name, _)        => name
@@ -100,6 +112,7 @@ private[emitsh] object Tree:
   /** The variables that these statements define, and the scope that each belongs to. */
   def definitions(stmts: List[Stmt]): List[(String, ScopeId)] = all(stmts).collect {
     case Stmt.Assign(name, scopeId, _, _)         => (name, scopeId)
+    case Stmt.ArrayDecl(name, scopeId, _, _)      => (name, scopeId)
     case Stmt.SaveLastStatus(name, scopeId, true) => (name, scopeId)
     case Stmt.ForIn(name, scopeId, _, _, _, _)    => (name, scopeId)
     case Stmt.Background(_, name, scopeId)        => (name, scopeId)

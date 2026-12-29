@@ -5,9 +5,10 @@ import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 import scala.compiletime.testing.typeCheckErrors
 import emitsh.*
+import emitsh.bash32.*
 import emitsh.test.{ExecResult, HostAssert, ShellCheck, ShellMatrix, ShRunner, TempDir}
 
-/** Benchmark 4, the half for POSIX, in every shell that a POSIX script must run in. */
+/** Benchmark 4: the script for POSIX shells in all of them, and the one for Bash in every Bash. */
 class BackupSuite extends AnyFunSuite, ParallelTestExecution:
   private val folder = "my data *"
 
@@ -28,9 +29,10 @@ class BackupSuite extends AnyFunSuite, ParallelTestExecution:
   test("ShellCheck finds nothing in the script and the libraries"):
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-demo") { dir =>
-      val files = outputs.map((name, unit) => Files.writeString(dir.resolve(name), HostAssert.assertCompiles(unit)))
-      val found = ShellCheck.check("sh", files*).get
-      assert(found.exitCode == 0, found.stdout + found.stderr)
+      for (dialect, units) <- outputs.groupBy((name, _) => if name == "backup-all.sh" then "bash" else "sh") do
+        val files = units.map((name, unit) => Files.writeString(dir.resolve(name), HostAssert.assertCompiles(unit)))
+        val found = ShellCheck.check(dialect, files*).get
+        assert(found.exitCode == 0, found.stdout + found.stderr)
     }
 
   test("a text is no name of a pack, and a checksum is no path"):
@@ -43,6 +45,33 @@ class BackupSuite extends AnyFunSuite, ParallelTestExecution:
     assert(text.map(_.message).mkString.contains("argument of type demolibs.Archive.PackName here"), text)
     assert(named == Nil)
     assert(sum.map(_.message).mkString.contains("Required: emitsh.types.AndOr[emitsh.types.Path]"), sum)
+
+  test("a library for Bash is not used in a script for a POSIX shell, nor in a library for one"):
+    val called   = typeCheckErrors("Target.Posix2017.script { emitsh.run(BashOnly.last(\"a\", \"b\")) }")
+    val exported = typeCheckErrors("Target.Posix2017.library(BashOnly.last)")
+    assert(called.map(_.message).mkString.contains("requires target emitsh.target.Bash32"), called)
+    assert(exported.map(_.message).mkString.contains("Bash32"), exported)
+    assert(typeCheckErrors("Target.Bash32.script { emitsh.run(BashOnly.last(\"a\", \"b\")) }") == Nil)
+    assert(typeCheckErrors("Target.Bash32.library(BashOnly.last, Archive.nameOf)") == Nil)
+
+  for sh <- ShellMatrix.forTier("bash-3.2+") do
+    test(s"many folders are packed by the same libraries in Bash (${sh.id})"):
+      places { (source, target) =>
+        val other  = Files.createDirectories(source.resolveSibling("two\nlines"))
+        val result = ShRunner.runScript(BackupAll.script, sh, List(target, source, other).map(_.toString))
+        val sums   = List(source, other).map(f => s"$target/${f.getFileName}.tar").map(file =>
+          s"$file ${Files.readString(File.of(s"$file.sum")).trim}\n"
+        )
+        assert(result == ExecResult(0, sums.mkString, ""))
+      }
+
+    test(s"a folder that cannot be packed is named, and the others are packed (${sh.id})"):
+      places { (source, target) =>
+        val gone   = s"$source/gone *"
+        val result = ShRunner.runScript(BackupAll.script, sh, List(target.toString, gone, source.toString))
+        assert(result.exitCode == 1 && result.stderr.endsWith(s"no backup of $gone\n"), result)
+        assert(target.toFile.list.toSet == Set(s"$folder.tar", s"$folder.tar.sum"))
+      }
 
   for sh <- ShellMatrix.forTier("posix-2017") do
     test(s"a folder is packed, and its checksum noted (${sh.id})"):
@@ -110,3 +139,11 @@ class BackupSuite extends AnyFunSuite, ParallelTestExecution:
   private def stubsFor(shell: String): Map[String, String] =
     if shell == "busybox" then Map.empty else Map("tar" -> "echo half; exit 2")
 end BackupSuite
+
+/** A library that needs Bash. */
+object BashOnly:
+  given Namespace = Namespace("bash_only")
+
+  val last = Target.Bash32.shFnVarargs[Str]("last"):
+    val all = defineArray("all", allArgs)
+    run(echo(all(all.length - 1)))

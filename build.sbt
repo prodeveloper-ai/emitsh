@@ -34,7 +34,7 @@ lazy val emitshCore = (project in file("emitsh-core"))
   * of core's tests on this module, because this module depends on core.
   */
 lazy val emitshTest = (project in file("emitsh-test"))
-  .dependsOn(emitshCore % "compile->compile;test->test")
+  .dependsOn(emitshCore)
   .settings(name := "emitsh-test", scalacOptions += "-Werror", libraryDependencies += scalatest)
 
 /** Benchmark 1. Its script is committed beside its source, for people to read, and a test compares the two. */
@@ -59,7 +59,18 @@ lazy val benchmarkFlagsConfig = (project in file("examples/benchmark-flags-confi
     Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
   )
 
-/** Benchmark 4, the half for POSIX: two libraries and a script that uses both. */
+/** Benchmark 3, for Bash. Its script is committed too. */
+lazy val benchmarkBash32 = (project in file("examples/benchmark-bash32"))
+  .dependsOn(emitshCore, emitshTest % Test)
+  .settings(
+    name           := "benchmark-bash32",
+    publish / skip := true,
+    scalacOptions += "-Werror",
+    libraryDependencies += scalatest,
+    Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
+  )
+
+/** Benchmark 4: two libraries for POSIX shells, and scripts for POSIX shells and for Bash that use both. */
 lazy val demoLibs = (project in file("examples/demo-libs"))
   .dependsOn(emitshCore, emitshTest % Test)
   .settings(
@@ -71,10 +82,11 @@ lazy val demoLibs = (project in file("examples/demo-libs"))
   )
 
 lazy val root = (project in file("."))
-  .aggregate(emitshCore, emitshTest, benchmarkLauncher, benchmarkFlagsConfig, demoLibs)
+  .aggregate(emitshCore, emitshTest, benchmarkLauncher, benchmarkFlagsConfig, benchmarkBash32, demoLibs)
   .settings(
     name           := "emitsh",
     publish / skip := true,
-    // It belongs to no project, because scala-cli runs it, and is formatted with this one.
-    Compile / scalafmt / unmanagedSources += baseDirectory.value / "examples/single-file/Greet.scala",
+    // They belong to no project, because scala-cli runs them, and are formatted with this one.
+    Compile / scalafmt / unmanagedSources ++= Seq("Greet.scala", "Logs.scala")
+      .map(baseDirectory.value / "examples/single-file" / _),
   )

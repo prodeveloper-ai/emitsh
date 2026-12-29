@@ -3,7 +3,7 @@ package demolibs
 import java.nio.file.{Files, Path as File}
 import emitsh.*
 
-/** Benchmark 4, the half for POSIX: a script made of two libraries that do not know each other. */
+/** Benchmark 4 for POSIX shells: a script made of two libraries that do not know each other. */
 object Backup:
   val script = Target.Posix2017.script:
     when(argCount !== 2):
@@ -21,9 +21,14 @@ object Backup:
 
 /** The generated files, by their names. */
 val outputs: List[(String, CompilationUnit[?, ?])] =
-  List("backup.sh" -> Backup.script, "archive.sh" -> Archive.library, "checksum.sh" -> Checksum.library)
+  List(
+    "backup.sh"     -> Backup.script,
+    "backup-all.sh" -> BackupAll.script,
+    "archive.sh"    -> Archive.library,
+    "checksum.sh"   -> Checksum.library,
+  )
 
-/** Writes the script and the two libraries: `sbt "demoLibs/run examples/demo-libs/generated"`. */
+/** Writes the scripts and the two libraries: `sbt "demoLibs/run examples/demo-libs/generated"`. */
 @main def writeAll(folder: String): Unit =
   for (name, unit) <- outputs do
     EmitSh.compile(unit) match

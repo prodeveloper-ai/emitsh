@@ -85,6 +85,7 @@ private[compiler] final class Statements(
       val read  = nodes.collect:
         case WordPart.VarRef(name, _)  => name
         case ArithExpr.VarRef(name, _) => name
+      if function.exists(Transform.hasLocal) then localsIn(nodes)
       for name <- read.distinct if checked(name) do
         error(
           ErrorCode.UncheckedNumRead,
@@ -110,6 +111,29 @@ private[compiler] final class Statements(
           s"$call in a trap would change the arguments of whatever is running when the signal comes",
           "Set a variable in the trap, and let the script look at it and move its arguments itself.",
         )
+
+  /** The variables of a function of Bash end with its call, and a trap that it sets runs when the call has long ended. */
+  private def localsIn(action: List[Node]): Unit =
+    val own  = function.toList.flatMap(fn => Tree.definitions(fn.body))
+    val used = action.collectFirst:
+      case WordPart.VarRef(name, Some(owner)) if own.contains((name, owner))      => name
+      case ArithExpr.VarRef(name, owner) if own.contains((name, owner))           => name
+      case WordPart.ArrayElem(name, owner, _) if own.contains((name, owner))      => name
+      case WordPart.ArrayLen(name, owner) if own.contains((name, owner))          => name
+      case ArgItem.AllArray(name, owner) if own.contains((name, owner))           => name
+      case Pipeline.ReadInto(name, owner, _, _, _) if own.contains((name, owner)) => name
+      case stmt: Stmt if Tree.definitions(List(stmt)).nonEmpty                => Tree.definitions(List(stmt)).head._1
+      case Stmt.Reassign(name, Some(owner), _) if own.contains((name, owner)) => name
+      case Stmt.SaveLastStatus(name, owner, _) if own.contains((name, owner)) => name
+      case Stmt.ArrayAppend(name, owner, _) if own.contains((name, owner))    => name
+      case Stmt.ArraySet(name, owner, _, _) if own.contains((name, owner))    => name
+    for name <- used do
+      error(
+        ErrorCode.CrossScopeVarLeak,
+        s"a trap in a function uses \"$name\", a variable of the function. It is `local` and ends with the call, and the trap runs " +
+          "wherever the script is when the signal comes, or at the end",
+        "Set the trap in the script itself, with a variable of the script. Or let the trap call a function, which has variables of its own.",
+      )
 
   private def moves(body: List[Stmt]): Option[String] = Tree.all(body).collectFirst:
     case Stmt.Shift(_)                                                  => "shift"
@@ -162,7 +186,7 @@ private[compiler] final class Statements(
         case Some(text) if text.matches("[-+][A-Za-z]+") =>
           // Each o takes the name of an option from the next argument.
           val names = rest.take(text.count(_ == 'o'))
-          names.contains(ArgItem.AllPositional) || setsArguments(rest.drop(names.size))
+          names.exists(!_.isInstanceOf[ArgItem.Single]) || setsArguments(rest.drop(names.size))
         case _ => true
 
   private def block(stmts: List[Stmt], before: State): Unit =
@@ -222,6 +246,18 @@ private[compiler] final class Statements(
       owner.fold(change(name, before))(use(name, _, before))
       val definedIn = owner.flatMap(scope => before.visible.get((name, scope))).getOrElse(before.loops)
       assign(name, value, before, definedIn, () => ())
+    case Stmt.ArrayDecl(name, scopeId, items, _) =>
+      words(items, before)
+      define(name)
+      declared(name, scopeId, before.copy(unchecked = before.unchecked - name))
+    case Stmt.ArrayAppend(name, owner, items) =>
+      use(name, owner, before)
+      words(items, before)
+      before
+    case Stmt.ArraySet(name, owner, index, value) =>
+      use(name, owner, before)
+      words(List(index, value), before)
+      before
     case Stmt.SaveLastStatus(name, scopeId, isDecl) =>
       if isDecl then define(name) else use(name, scopeId, before)
       val after = before.copy(unchecked = before.unchecked - name)
@@ -308,6 +344,7 @@ private[compiler] final class Statements(
   private def turn(repeated: List[Stmt], before: State): State =
     val again = Tree.all(repeated).collect:
       case Stmt.Assign(name, _, _, _)         => name
+      case Stmt.ArrayDecl(name, _, _, _)      => name
       case Stmt.SaveLastStatus(name, _, true) => name
       case Stmt.Background(_, name, _)        => name
       case Stmt.ForIn(name, _, _, _, _, _)    => name
@@ -416,16 +453,26 @@ private[compiler] final class Statements(
     case pipe: Pipeline.Pipe       => lostReads(pipe)
     case capture: WordPart.Capture =>
       lostReads(capture)
-      if hidesPipes && !capture.anyPipe then
-        for (stages, fn) <- hiding(capture.andOr) do hiddenFailure(stages, fn)
+      if hidesPipes && capture.status == PipeStatus.Every then
+        for (stages, fn) <- hiding(capture.andOr) do hiddenFailure(stages, fn, "this capture", "a capture")
+      // The capture turns pipefail off, also for the functions that it calls, which can count on it.
+      else if !hidesPipes && capture.status == PipeStatus.Last then withoutPipefail(capture.andOr)
+    case WordPart.ArrayElem(name, owner, _)                                          => read(name, Some(owner), before)
+    case WordPart.ArrayLen(name, owner)                                              => read(name, Some(owner), before)
+    case ArgItem.AllArray(name, owner)                                               => read(name, Some(owner), before)
     case Pipeline.ReadInto(name, owner, _, _, _)                                     => use(name, owner, before)
     case WordPart.VarRef(name, owner)                                                => read(name, owner, before)
     case ArithExpr.VarRef(name, owner)                                               => read(name, Some(owner), before)
     case WordPart.ParamExpand(WordPart.VarRef(name, None), ParamOp.AssignDefault(_)) => change(name, before)
     case WordPart.SpecialParam(symbol, Some(owner))                                  => parameter(symbol, owner)
     case ArithExpr.SpecialParam(symbol, Some(owner))                                 => parameter(symbol, owner)
-    case redirect: Redirect                                                          => redirection(redirect)
-    case _                                                                           => ()
+    case redirect: Redirect                                                          =>
+      redirection(redirect)
+      redirect match
+        case Redirect.ProcSubIn(_, commands)  => processSubstitution(commands)
+        case Redirect.ProcSubOut(_, commands) => processSubstitution(commands)
+        case _                                => ()
+    case _ => ()
 
   private def parameter(symbol: String, owner: ScopeId): Unit =
     if !function.exists(_.scopeId == owner) then
@@ -434,6 +481,66 @@ private[compiler] final class Statements(
         s"parameter $symbol of a function is used outside of that function, where $$$symbol is another argument",
         "Use a parameter only in the body that gets it. A function gives a value back by printing it: define(\"x\", capture(f(...)) orElse exit(1)).",
       )
+
+  /** Bash forgets the status of these commands, also under `set -e` and `pipefail`, so the script has to say itself what happens when
+    * they fail.
+    */
+  private def processSubstitution(commands: AndOr): Unit =
+    lostReads(commands)
+    if !ignoresFailure(commands) && endsEarly(commands) then
+      val text = Render.commands(commands)
+      once(
+        ErrorCode.HiddenPipeFailure,
+        s"`$text` in a process substitution can end before what || says is run: an exit, or a value that is not there under set -u, ends " +
+          "the copy of the shell that runs the commands. Nothing sees that, and the script would go on",
+        "Give a value from outside, such as arg(1) or envVar(...), to a variable with define before it, and use the variable, or write " +
+          "orDefault. In a function, write returnCode in place of exit. If a failure may be ignored, write || trueCmd.",
+      )
+    else if !isHandled(commands) then
+      val text = Render.commands(commands)
+      once(
+        ErrorCode.HiddenPipeFailure,
+        s"nothing sees the status of `$text` in a process substitution. Were it to fail, the script would go on with what it has printed, " +
+          "as if that were all",
+        "Say with || what happens then, as in cmd(\"find\", ...) || cmd(\"touch\", failed), and let the script look for the sign. If a " +
+          "failure may be ignored, write || trueCmd. To stop before anything is done with a part of the output, write it to a file first, " +
+          "with run(...), and read that.",
+      )
+    // `a | b || c` runs c only when b fails, unless the author wants to hear nothing of a failure anyway.
+    else if hidesPipes && !ignoresFailure(commands) then
+      for (stages, fn) <- hiding(commands) do
+        hiddenFailure(stages, fn, "this process substitution", "a process substitution")
+
+  /** The captures and process substitutions in functions that these commands call, and that ask for every status in a pipe. */
+  private def withoutPipefail(commands: AndOr): Unit =
+    for
+      fn             <- functions.reachable(Tree.calls(List(commands)))
+      (asked, where) <- Tree.all(fn.body).collect {
+        case WordPart.Capture(inner, PipeStatus.Every)               => inner -> "a capture"
+        case Redirect.ProcSubIn(_, inner) if !ignoresFailure(inner)  => inner -> "a process substitution"
+        case Redirect.ProcSubOut(_, inner) if !ignoresFailure(inner) => inner -> "a process substitution"
+      }.toList
+      (stages, in) <- hiding(asked)
+    do hiddenFailure(stages, in.orElse(Some(fn)), where, "unsafeLastStatus")
+
+  /** Whether the list says what to do when its commands fail, or none of them can. */
+  private def isHandled(commands: AndOr): Boolean = commands match
+    case AndOr.Or(_, _)                                                => true
+    case AndOr.Single(command) if !command.isInstanceOf[Pipeline.Pipe] => !mayFail(command)
+    case _                                                             => false
+
+  /** Whether the copy of the shell can end in the middle of these commands, so that no || after them is reached. */
+  private def endsEarly(commands: AndOr): Boolean =
+    val called = functions.reachable(Tree.all(List(commands)).collect { case Pipeline.CallFn(fn, _, _) => fn }.toList)
+    val nodes  = commands :: called.flatMap(_.body)
+    Startup.canStop(nodes, nounset = true) || Tree.all(nodes).exists:
+      case Stmt.Exit(_)      => true
+      case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "exec"))
+      case _                 => false
+
+  private def ignoresFailure(commands: AndOr): Boolean = commands match
+    case AndOr.Or(_, AndOr.Single(Pipeline.Cmd(Nil, program, Nil, Nil))) => program == OwnCommand.True.word
+    case _                                                               => false
 
   /** The name of the function in which a division could fail, starting from this one. */
   private def divides(fn: FnDef): Option[String] = functions.reachable(List(fn)).find(f =>
@@ -478,10 +585,11 @@ private[compiler] final class Statements(
     case Stmt.Assign(_, _, value, _)        => commandsOf(fallbackOf(value), prints)
     case Stmt.Reassign(_, _, value)         => commandsOf(fallbackOf(value), prints)
     case Stmt.Trap(action, _)               => commandsOf(action, prints)
-    case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_) | Stmt.SaveLastStatus(_, _, _) => Nil
-    case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_)   => Nil
-    case Stmt.SetPositional(_) | Stmt.ExecRedirects(_)                            => Nil
-    case Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_)         => Nil
+    case Stmt.ArrayDecl(_, _, _, _) | Stmt.ArrayAppend(_, _, _) | Stmt.ArraySet(_, _, _, _) => Nil
+    case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_) | Stmt.SaveLastStatus(_, _, _)           => Nil
+    case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_)             => Nil
+    case Stmt.SetPositional(_) | Stmt.ExecRedirects(_)                                      => Nil
+    case Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_)                   => Nil
 
   private def loopOf(cond: Cond, body: List[Stmt], prints: Boolean): List[Ran] = asked(cond, prints) :::
     commandsOf(body, prints)
@@ -492,6 +600,7 @@ private[compiler] final class Statements(
     case Cond.And(left, right)   => asked(left, prints) ::: asked(right, prints)
     case Cond.Or(left, right)    => asked(left, prints) ::: asked(right, prints)
     case Cond.FileTest(_, _) | Cond.StrTest(_, _) | Cond.StrCmp(_, _, _) | Cond.NumCmp(_, _, _) => Nil
+    case Cond.BashGlobMatch(_, _) | Cond.BashRegexMatch(_, _)                                   => Nil
 
   private def fallbackOf(value: AssignRhs): List[Stmt] = value match
     case AssignRhs.WordRhs(_, fallback)                            => fallback
@@ -506,8 +615,10 @@ private[compiler] final class Statements(
     * that of the errors could lead back there, and so could the errors once `2>&1` has sent them there.
     */
   private def printsElsewhere(redirects: List[Redirect]): Boolean = redirects.reverseIterator.collectFirst {
-    case Redirect.ToFile(Fd.Stdout, _, _)      => true
-    case Redirect.Close(Fd.Stdout)             => true
+    case Redirect.ToFile(Fd.Stdout, _, _) => true
+    case Redirect.Close(Fd.Stdout)        => true
+    // What the commands print goes where this would have gone.
+    case Redirect.ProcSubOut(Fd.Stdout, _)     => false
     case Redirect.Dup(Fd.Stdout, Fd.Stderr, _) => !redirects.contains(Redirect.Dup(Fd.Stderr, Fd.Stdout))
     case Redirect.Dup(Fd.Stdout, _, _)         => false
   }.contains(true)
@@ -517,7 +628,7 @@ private[compiler] final class Statements(
     for case Pipeline.ReadInto(name, _, _, _, _) <- Tree.all(List(commands)) do
       once(
         ErrorCode.ReadInPipeline,
-        s"a line is read into \"$name\" inside a pipe, a capture or a background job. The shell runs these in copies of itself, so the " +
+        s"a line is read into \"$name\" inside a pipe, a capture, a process substitution or a background job. The shell runs these in copies of itself, so the " +
           "script would not get the line",
         s"Give the text to a variable, val text = define(\"text\", capture(...) orElse exit(1)), and read it from a here-document: " +
           "when(nonEmpty(text)) { whileRead(\"line\", Redirect.hereDoc(hereDocExpanded(\"EOF\", text))) { line => ... } }. Without the when, " +
@@ -540,7 +651,7 @@ private[compiler] final class Statements(
   /** The first command before the last that can fail. Its failure would show neither in the status nor in the value. `in` is the
     * function that has the pipe, if the capture does not have it itself.
     */
-  private def hiddenFailure(stages: List[Pipeline], in: Option[FnDef]): Unit =
+  private def hiddenFailure(stages: List[Pipeline], in: Option[FnDef], here: String, caller: String): Unit =
     stages.init.indexWhere(mayFail) match
       case -1 => ()
       case i  =>
@@ -555,8 +666,8 @@ private[compiler] final class Statements(
               s"feed the rest from it: capture(echo(out) | ...). Or"
         once(
           ErrorCode.HiddenPipeFailure,
-          s"the shell reports only the last command of `${text(stages)}` in ${in.fold("this capture")(fn =>
-              s"the function \"${fn.name}\", which a capture calls"
+          s"the shell reports only the last command of `${text(stages)}` in ${in.fold(here)(fn =>
+              s"the function \"${fn.name}\", which $caller calls"
             )}. Were `$culprit` to end because $why, the script would " +
             "go on with what is left, and a fallback would not run",
           s"$advice, if only the last command counts, write capture(...).unsafeLastStatus.",
@@ -586,6 +697,7 @@ private[compiler] final class Statements(
     case WordPart.ParamExpand(_, ParamOp.Default(_, word))    => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.Alt(word))           => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) => maybeNoValue(word)
+    case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0   => true
     // The author has accepted a failure in it.
     case WordPart.Capture(_, _)                             => false
     case division: ArithExpr.BinOp if isUncertain(division) => true
@@ -597,6 +709,9 @@ private[compiler] final class Statements(
       case Redirect.FromFile(fd, _)              => List(fd)
       case Redirect.Dup(from, to, _)             => List(from, to)
       case Redirect.Close(fd)                    => List(fd)
+      case Redirect.HereString(fd, _)            => List(fd)
+      case Redirect.ProcSubIn(fd, _)             => List(fd)
+      case Redirect.ProcSubOut(fd, _)            => List(fd)
       case Redirect.HereDoc(fd, delimiter, body) =>
         // The shell compares the lines as they are written, before it puts any value in.
         if Render.hereDocText(body).split("\n", -1).contains(delimiter) then
@@ -678,7 +793,7 @@ private[compiler] final class Statements(
         s"\"$name\" is defined twice, and the shell has only one variable of that name, also across blocks",
         s"Give the variable that is there another value with $name := ..., or define the second one under another name. A variable that " +
           "a loop of Scala sets again and again is defined before it. A helper of Scala that defines a variable writes it anew at every " +
-          "call: make the helper a function of the shell, with Target.Posix2017.shFn0 to shFn3, which can be called again and again.",
+          "call: make the helper a function of the shell, with shFn0 to shFn3 of the target, which can be called again and again.",
       )
     if function.isEmpty && changed(name) then taken(name)
 

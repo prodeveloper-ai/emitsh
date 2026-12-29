@@ -4,6 +4,7 @@ import scala.annotation.tailrec
 import emitsh.Product
 import emitsh.ast.*
 import emitsh.macros.IdentMacro
+import emitsh.target.TargetId
 
 /** What a script does before its own first statement: it looks for the programs and the capabilities that it needs (CR-5, FR-29), and
   * gets ready to remove its temporary folders, however it ends (AR-8).
@@ -15,8 +16,16 @@ private[compiler] object Startup:
   private val OnExit   = s"${Product.reservedPrefix}on_exit"
   private val OnSignal = s"${Product.reservedPrefix}on_signal"
 
+  /** The array that remembers every folder, on a target that has arrays. */
+  val Folders = s"${Product.reservedPrefix}tmpdirs"
+
+  def hasArrays(target: TargetId): Boolean = target != TargetId.Posix2017
+
   /** The variable that has the status once the script has come to an end of its own. */
   val Ended = s"${Product.reservedPrefix}ended"
+
+  /** Counts the folders in the cleanup. The script can have made any name of its own readonly, and `local` would fail for that. */
+  private val Index = s"${Product.reservedPrefix}i"
 
   /** PATH as it was at the start, for a script that changes it and still needs `rm` at its end. */
   private val Path = s"${Product.reservedPrefix}path"
@@ -75,12 +84,17 @@ private[compiler] object Startup:
   private val Words = IdentMacro.ReservedWords ++ Set("{", "}", "!", "[[", "]]")
 
   /** Whether these statements give the shell another PATH, as far as the compiler can see. */
-  def changesPath(stmts: List[Stmt]): Boolean =
-    Tree.definitions(stmts).exists(_._1 == "PATH") || Tree.all(stmts).exists:
-      case Stmt.Reassign("PATH", _, _) | Stmt.UnsetEnv("PATH")                        => true
-      case Stmt.SaveLastStatus("PATH", _, _) | Pipeline.ReadInto("PATH", _, _, _, _)  => true
-      case WordPart.ParamExpand(WordPart.VarRef("PATH", _), ParamOp.AssignDefault(_)) => true
-      case cmd: Pipeline.Cmd => Invocation.of(cmd).variables.contains("PATH")
+  def changesPath(stmts: List[Stmt]): Boolean = changes("PATH", stmts)
+
+  /** Whether these statements give this variable of the shell another value, as far as the compiler can see. */
+  def changes(variable: String, stmts: List[Stmt]): Boolean =
+    Tree.definitions(stmts).exists(_._1 == variable) || Tree.all(stmts).exists:
+      case Stmt.Reassign(name, _, _)                                                => name == variable
+      case Stmt.UnsetEnv(name)                                                      => name == variable
+      case Stmt.SaveLastStatus(name, _, _)                                          => name == variable
+      case Pipeline.ReadInto(name, _, _, _, _)                                      => name == variable
+      case WordPart.ParamExpand(WordPart.VarRef(name, _), ParamOp.AssignDefault(_)) => name == variable
+      case cmd: Pipeline.Cmd => Invocation.of(cmd).variables.contains(variable)
       case _                 => false
 
   /** The commands that every shell of the targets runs itself. */
@@ -90,23 +104,29 @@ private[compiler] object Startup:
     "test", "true", "type", "ulimit", "umask", "unalias", "wait",
   )
 
-  def cleanup(code: Hygienic, config: CompileConfig): List[String] =
+  def cleanup(target: TargetId, code: Hygienic, config: CompileConfig): List[String] =
     if code.tempDirs.isEmpty then Nil
     else
-      val tab     = config.indent
-      val folders = code.tempDirs.zipWithIndex.map((dir, i) => folder(i + 1) -> made(dir.prefix))
+      val tab                         = config.indent
+      val patterns                    = code.tempDirs.map(dir => made(dir.prefix))
+      val (nothingYet, removeFolders) =
+        if hasArrays(target) then (List(s"$Folders=()"), fromArray(patterns.distinct, tab))
+        else
+          val folders = patterns.zipWithIndex.map((pattern, i) => folder(i + 1) -> pattern)
+          val remove  = folders.reverse.map((name, pattern) =>
+            s"""${tab}case $$$name in $pattern) rm -rf -- "$$$name" || : ;; esac"""
+          )
+          (folders.map((name, _) => s"$name=''"), remove)
       val marks   = marksEnd(code, config)
       val newPath = code.bodies.exists(changesPath)
       "# Removes the temporary folders when the script ends, or a signal ends it." ::
-        folders.map((name, _) => s"$name=''") :::
+        nothingYet :::
         (if marks then List(s"$Ended=''") else Nil) :::
         (if newPath then List(s"$Path=$${PATH-}") else Nil) :::
         s"$Cleanup() {" ::
         s"${tab}trap '' ${Traps.Signals.mkString(" ")}" ::
         (if newPath then List(s"${tab}PATH=$$$Path") else Nil) :::
-        folders.reverse.map((name, pattern) =>
-          s"""${tab}case $$$name in $pattern) rm -rf -- "$$$name" || : ;; esac"""
-        ) :::
+        removeFolders :::
         "}" ::
         (if marks then marked(tab) else Nil) :::
         List(
@@ -119,6 +139,18 @@ private[compiler] object Startup:
           "}",
           if marks then s"""trap '$OnExit "$$?"' EXIT""" else s"trap $Cleanup EXIT",
         ) ::: Traps.Signals.map(signal => s"trap '$OnSignal $signal ${128 + signal.number}' $signal")
+
+  /** The last folder first. The number of elements is 0 for an empty array in every Bash, also under `set -u`. */
+  private def fromArray(patterns: List[String], tab: String): List[String] = List(
+    s"${tab}local $Index",
+    s"$tab$Index=$${#$Folders[@]}",
+    s"""${tab}while [ "$$$Index" -gt 0 ]; do""",
+    s"$tab$tab$Index=$$(($Index - 1))",
+    s"$tab${tab}case $${$Folders[$Index]} in",
+    s"""$tab$tab$tab${patterns.mkString("|")}) rm -rf -- "$${$Folders[$Index]}" || : ;;""",
+    s"$tab${tab}esac",
+    s"${tab}done",
+  )
 
   private def marked(tab: String): List[String] = List(
     s"$OnExit() {",
@@ -144,13 +176,15 @@ private[compiler] object Startup:
 
   /** Whether the shell can stop at a value that is not there, and not in a copy of itself, which ends with a status that counts. */
   @tailrec
-  private def canStop(left: List[Node], nounset: Boolean): Boolean = left match
+  def canStop(left: List[Node], nounset: Boolean): Boolean = left match
     case Nil                                                                                              => false
     case WordPart.VarRef(_, None) :: _ if nounset                                                         => true
     case WordPart.SpecialParam(symbol, None) :: _ if nounset && symbol != "0" && symbol.forall(_.isDigit) => true
+    case (WordPart.ArrayElem(_, _, _) | WordPart.BashSource0) :: _ if nounset                             => true
     case WordPart.ParamExpand(_, ParamOp.OrFail(_)) :: _                                                  => true
-    case WordPart.ParamExpand(_, ParamOp.Default(_, word)) :: rest    => canStop(word :: rest, nounset)
-    case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) :: rest => canStop(word :: rest, nounset)
-    case WordPart.ParamExpand(_, ParamOp.Alt(word)) :: rest           => canStop(word :: rest, nounset)
-    case WordPart.Capture(_, _) :: rest                               => canStop(rest, nounset)
-    case node :: rest                                                 => canStop(Tree.children(node) ::: rest, nounset)
+    case WordPart.ParamExpand(_, ParamOp.Default(_, word)) :: rest      => canStop(word :: rest, nounset)
+    case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) :: rest   => canStop(word :: rest, nounset)
+    case WordPart.ParamExpand(_, ParamOp.Alt(word)) :: rest             => canStop(word :: rest, nounset)
+    case WordPart.Capture(_, _) :: rest                                 => canStop(rest, nounset)
+    case (Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _)) :: rest => canStop(rest, nounset)
+    case node :: rest => canStop(Tree.children(node) ::: rest, nounset)

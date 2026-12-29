@@ -1,5 +1,8 @@
 package emitsh.ast
 
+import java.util.regex.Pattern
+import emitsh.target.TargetId
+
 /** What a simple command runs in the end. `command -p shift` and `builtin shift` run `shift`, so whoever looks for a command by
   * its name must look here and never at the first word.
   *
@@ -27,6 +30,83 @@ private[emitsh] final case class Invocation(
     case Some(declares) if Invocation.Declares(declares) => if options("").letters.contains('f') then Nil else named("")
     case _                                               => Nil
 
+  /** How a builtin of Bash could run the commands in a text that only the running script knows. */
+  def risk: Option[Risk] =
+    val found = options("")
+    name match
+      case Some("let") => Option.when(!args.forall(isConstant))(Risk.Calculation("let"))
+      case Some(declares @ ("declare" | "typeset" | "local" | "readonly")) =>
+        val letters = found.letters
+        // With -i, every later value of the variable is calculated as well.
+        if letters.contains('i') then Some(Risk.Calculation(s"$declares -i"))
+        else if letters.exists("aA".contains(_)) && found.rest.exists(_.literal.isEmpty) then
+          Some(Risk.Items(s"$declares -${letters.filter("aA".contains(_)).head}"))
+        else if letters.contains('f') then None
+        else openName(found.rest)
+      case Some("unset") if found.letters.contains('f') => None
+      case Some("unset")                                => openName(found.rest)
+      case Some("read")                                 => openName(named(options("a", "dinNptu")))
+      case Some("mapfile" | "readarray")                => openName(named(options("", "dnOsuCc")))
+      case Some("printf")                               => openName(options("v").values).orElse(hiddenOption("v"))
+      case Some("wait")                                 => openName(options("p").values).orElse(hiddenOption("p"))
+      case Some("test" | "[")                           => tested
+      case _                                            => None
+
+  private def openName(names: List[ArgItem]): Option[Risk] =
+    Option.when(names.exists(Invocation.isOpenName))(Risk.OpenName)
+
+  /** `name=1`, and nothing that has a value of its own: `let` calculates with the text in every variable that it reads. */
+  private def isConstant(arg: ArgItem): Boolean =
+    arg.literal.exists(_.matches("(?s)\\s*[A-Za-z_][A-Za-z0-9_]*\\s*=[^=A-Za-z_$`\\[]*"))
+
+  /** `test "$a" "$b"` is `test -v 'x[$(id)]'` for the right texts. An operator between them, as in `"$a" = "$b"`, rules that out. */
+  private def tested: Option[Risk] =
+    val pairs = args.zip(args.drop(1))
+    openName(pairs.collect { case (Invocation.IsSet(), name) => name }).orElse:
+      Option.when(args.exists(Invocation.isSpread) || pairs.exists((option, name) =>
+        option.literal.isEmpty && Invocation.canBe(option, "-v") && Invocation.isOpenName(name)
+      ))(Risk.HiddenOption("v"))
+
+  /** Whether the first word after the options that are written can be one more, with the name of a variable. */
+  private def hiddenOption(letter: String): Option[Risk] =
+    val found   = options(letter)
+    val counted = found.rest.sizeIs > 1 || found.letters.contains('n')
+    val isOpen  = !found.isOver && found.rest.headOption.exists: first =>
+      Invocation.isSpread(first) || counted && first.literal.isEmpty && Invocation.canStartWithDash(first)
+    Option.when(isOpen)(Risk.HiddenOption(letter))
+
+  /** What is written here and belongs to a newer shell than those of the target, if it does. */
+  def tooNewFor(target: TargetId): Option[String] =
+    val command = name.mkString
+    val found   = options("")
+    val isPosix = target == TargetId.Posix2017
+    name match
+      case Some("set") =>
+        val pairs = args.map(_.literal.mkString).takeWhile(_ != "--")
+        Option.when(isPosix && pairs.zip(pairs.drop(1)).exists((option, value) =>
+          option.matches("[-+][A-Za-z]*o") && value == "pipefail"
+        ))("set -o pipefail")
+      case Some("mapfile" | "readarray")                                      => Some(command)
+      case Some("local" | "declare" | "typeset" | "shopt" | "let") if isPosix => Some(command)
+      case Some("local" | "declare" | "typeset" | "readonly")                 =>
+        found.letters.find("Anglu".contains(_)).map(letter => s"$command -$letter")
+      case Some("wait")       => options("p").letters.find("np".contains(_)).map(letter => s"wait -$letter")
+      case Some("test" | "[") => args.zip(args.drop(1)).collectFirst:
+          case (Invocation.IsSet(), of) if !of.literal.exists(Invocation.NoOperand) => s"$command -v"
+      case _ => None
+
+  /** Whether it keeps the shell from changing this variable again. */
+  def locks(variable: String): Boolean = variables.contains(variable) &&
+    (name match
+      case Some("readonly")                      => true
+      case Some("declare" | "typeset" | "local") => options("").letters.contains('r')
+      case _                                     => false)
+
+  /** Whether a builtin that declares variables gets one whose value holds a capture. */
+  def assignsCapture: Boolean = name.exists(Invocation.Assigns) && Tree.all(args).exists:
+    case WordPart.Capture(_, _) => true
+    case _                      => false
+
   /** The program that `exec` puts in the place of the shell. */
   def replacement: Option[String] =
     if name.contains("exec") then options("", withValue = "a").rest.headOption.flatMap(_.literal) else None
@@ -43,8 +123,8 @@ private[emitsh] final case class Invocation(
           case Some("-")                                            => Some(TrapChange(signals(rest), sets = false))
           case Some(text) if rest.isEmpty || text.matches("[0-9]+") => Some(TrapChange(signals(operands), sets = false))
           case Some("") => Some(TrapChange(signals(rest), sets = true, acts = false))
-          case None if first == ArgItem.AllPositional || rest.isEmpty => Some(TrapChange(List(None), sets = true))
-          case _                                                      => Some(TrapChange(signals(rest), sets = true))
+          case None if !first.isInstanceOf[ArgItem.Single] || rest.isEmpty => Some(TrapChange(List(None), sets = true))
+          case _ => Some(TrapChange(signals(rest), sets = true))
 
   /** The names as [[Signal]] has them: a shell takes `INT`, `2`, and some take `SIGINT` and `int`. */
   private def signals(words: List[ArgItem]): List[Option[String]] = words.map(_.literal.map: text =>
@@ -55,10 +135,20 @@ private[emitsh] final case class Invocation(
       .fold(name)(_.toString))
 
   private def named(withValue: String, withVariable: String = ""): List[String] =
-    val found = options(withVariable, withValue)
-    found.variables ::: found.rest.flatMap(Invocation.variable)
+    named(options(withVariable, withValue)).flatMap(Invocation.variable)
 
-  private final case class Options(letters: String, variables: List[String], rest: List[ArgItem])
+  private def named(found: Options): List[ArgItem] = found.values ::: found.rest
+
+  /** @param values the names of variables that options have
+    * @param isOver whether `--` says that no option follows
+    */
+  private final case class Options(
+      letters: String,
+      values: List[ArgItem],
+      rest: List[ArgItem],
+      isOver: Boolean = false,
+  ):
+    def variables: List[String] = values.flatMap(Invocation.variable)
 
   /** Reads the options as the shell does: `-rp text` holds `r`, and `p` with a value.
     *
@@ -66,21 +156,51 @@ private[emitsh] final case class Invocation(
     * @param withValue the options that have another value
     */
   private def options(withVariable: String, withValue: String = ""): Options =
-    def next(left: List[ArgItem], letters: String, variables: List[String]): Options =
+    def next(left: List[ArgItem], letters: String, values: List[ArgItem]): Options =
       left.headOption.flatMap(_.literal) match
-        case Some("--") => Options(letters, variables, left.tail)
+        case Some("--") => Options(letters, values, left.tail, isOver = true)
         case Some(text) if text.length > 1 && (text(0) == '-' || text(0) == '+') =>
           val flags = text.drop(1).takeWhile(c => !withVariable.contains(c) && !withValue.contains(c))
           text.drop(1 + flags.length) match
-            case ""    => next(left.tail, letters + flags, variables)
+            case ""    => next(left.tail, letters + flags, values)
             case found =>
               val (value, rest) =
                 if found.length > 1 then (Some(ArgItem.Single(Word.lit(found.drop(1)))), left.tail)
                 else (left.tail.headOption, left.tail.drop(1))
-              val more = if withVariable.contains(found(0)) then value.toList.flatMap(Invocation.variable) else Nil
-              next(rest, letters + flags + found(0), variables ::: more)
-        case _ => Options(letters, variables, left)
+              val more = if withVariable.contains(found(0)) then value.toList else Nil
+              next(rest, letters + flags + found(0), values ::: more)
+        case _ => attached(left, withVariable, withValue) match
+            case Some((letter, value)) => next(left.tail, letters + letter, values ::: value.toList)
+            case None                  => Options(letters, values, left)
     next(args, "", Nil)
+
+  /** An option with a value in the same word that only the running script knows, as in `-v$name`. */
+  private def attached(
+      left: List[ArgItem],
+      withVariable: String,
+      withValue: String
+  ): Option[(String, Option[ArgItem])] =
+    left.headOption.collect { case ArgItem.Single(word) => word.normal }.collect:
+      case WordPart.Lit(Invocation.Flags(flags)) :: value
+          if flags.exists(c => (withVariable + withValue).contains(c)) =>
+        val (before, found) = flags.span(c => !(withVariable + withValue).contains(c))
+        val isVariable      = withVariable.contains(found.head)
+        val name            = ArgItem.Single(Word(WordPart.Lit(found.tail) :: value))
+        (before + found.head, Option.when(isVariable)(name))
+
+/** How a text could get to where Bash runs the commands in it. */
+private[emitsh] enum Risk:
+  /** As the name of a variable: Bash calculates the index in `x[...]`. */
+  case OpenName
+
+  /** In a calculation. */
+  case Calculation(by: String)
+
+  /** As the items of an array, which Bash reads as it reads a script. */
+  case Items(by: String)
+
+  /** As the option of this letter, with the name of a variable after it. */
+  case HiddenOption(letter: String)
 
 /** A `trap` that an author writes as a plain command.
   *
@@ -103,7 +223,49 @@ private[emitsh] object Invocation:
         // After a name alone, as in n$x, the rest is part of the name.
         case WordPart.Lit(text @ Named(name)) :: _ if text != name => Some(name)
         case _                                                     => None
-    case ArgItem.AllPositional => None
+    case ArgItem.AllPositional | ArgItem.AllArray(_, _) => None
+
+  private val Flags = "(?s)[-+](.+)".r
+
+  /** `test -v name`, which also calculates the index in the name. */
+  private object IsSet:
+    def unapply(arg: ArgItem): Boolean = arg.literal.contains("-v")
+
+  /** Before one of these, a `-v` is a text that is compared, or the last word of a test. */
+  private val NoOperand = Set("]", "=", "==", "!=", "-a", "-o")
+
+  private val Assigns = Declares - "unset"
+
+  private val Calculated = "(?s)[A-Za-z_][A-Za-z0-9_]*\\[(?![0-9]+\\]|[@*]\\]).*".r
+
+  /** `name=` and what follows it. A `=` inside the index of an element is no such thing. */
+  private val Assigned = "(?s)[A-Za-z_][A-Za-z0-9_]*(\\[([0-9]+|[@*])\\])?\\+?=.*".r
+
+  /** A name with a part, before any `=`, that only the running script knows, or with an index that is no plain number: the value of `i` in
+    * `x[i]` is calculated in turn.
+    */
+  private def isOpenName(arg: ArgItem): Boolean = arg match
+    case ArgItem.Single(word) => word.normal match
+        case Nil                      => false
+        case List(WordPart.Lit(text)) => Calculated.matches(text)
+        case WordPart.Lit(text) :: _  => !Assigned.matches(text)
+        case _                        => true
+    case ArgItem.AllPositional | ArgItem.AllArray(_, _) => true
+
+  private def isSpread(arg: ArgItem): Boolean = !arg.isInstanceOf[ArgItem.Single]
+
+  /** Whether the word can turn out to be this text. */
+  private def canBe(arg: ArgItem, text: String): Boolean = arg match
+    case ArgItem.Single(word) =>
+      val pattern = word.normal.map:
+        case WordPart.Lit(written) => Pattern.quote(written)
+        case _                     => ".*"
+      text.matches(pattern.mkString("(?s)", "", ""))
+    case _ => true
+
+  private def canStartWithDash(arg: ArgItem): Boolean = arg match
+    case ArgItem.Single(Word(WordPart.Lit(written) :: _)) if written.nonEmpty => written.startsWith("-")
+    case _                                                                    => true
 
   def of(command: Pipeline.Cmd): Invocation =
     through(ArgItem.Single(command.program) :: command.args, viaBuiltin = false, ignoresPath = false)

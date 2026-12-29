@@ -3,6 +3,7 @@ package externalcaller
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.*
 import emitsh.Fixtures.tokenValue
+import emitsh.bash32.{checkedAnsiC, checkedDefineArray, checkedDefineReadNul, checkedWhileReadNul}
 import emitsh.dsl.{
   checkedArg, checkedBackground, checkedDefine, checkedDefineLastStatus, checkedDefineRead, checkedDivision,
   checkedEnvVar, checkedForEach,
@@ -65,6 +66,11 @@ class ForgedTokenSuite extends AnyFunSuite:
     refused(Target.Posix2017.checkedShFn1(name, Forged.param, out)(_ => ()))
     refused(Target.Posix2017.checkedShFnVarargs1(name, Forged.param, out)(_ => ()))
     refused(Target.Posix2017.checkedShFn0(name, Forged.claimable)(()))
+    refused(Target.Bash32.script(checkedDefineArray[String, Str](Forged.variable, TypeMacro.kindOf[Str], "x")))
+    refused(Target.Bash32.script(checkedDefineArray[Int, Num](IdentMacro.checkVarName[Bash32]("n"), Forged.kind, 1)))
+    refused(Target.Bash32.script(emitsh.run(echo(checkedAnsiC(Forged.ansiC)))))
+    refused(Target.Bash32.script(checkedDefineReadNul(Forged.variable)))
+    refused(Target.Bash32.script(checkedWhileReadNul(Forged.variable)(_ => ())))
     // The compiler of the script checks a status as well.
     Target.Posix2017.script(checkedReturn(Forged.status))
 

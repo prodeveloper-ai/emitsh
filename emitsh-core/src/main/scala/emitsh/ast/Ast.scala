@@ -23,8 +23,8 @@ private[emitsh] enum ArithExpr:
   /** `ownerScopeId` is the function that `$1` is a parameter of. */
   case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId])
 
-  /** `${#v}`, `${n:-0}`: an expansion that gives a number. */
-  case Expand(part: WordPart.ParamExpand)
+  /** `${#v}`, `${n:-0}`, `${sizes[i]}`: an expansion that gives a number. */
+  case Expand(part: WordPart.ParamExpand | WordPart.ArrayElem | WordPart.ArrayLen)
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
 
 /** What `${...}` does with a parameter. `colon` treats an empty value as one that is not set. */
@@ -47,6 +47,17 @@ private[emitsh] enum CasePattern:
   case Literal(value: String)
 
 /** What a shell word is made of. */
+/** What the author of a capture expects of the pipes in it. */
+private[emitsh] enum PipeStatus:
+  /** A failure of any command counts. */
+  case Every
+
+  /** That of the last command counts, whatever the options of the shell say. */
+  case Last
+
+  /** None is asked for: the shell may pass over a failure. */
+  case Unasked
+
 private[emitsh] enum WordPart:
   case Lit(value: String)
 
@@ -61,9 +72,21 @@ private[emitsh] enum WordPart:
   /** `target` is a variable or an argument. */
   case ParamExpand(target: WordPart.VarRef | WordPart.SpecialParam, op: ParamOp)
 
-  /** `$(...)`. `anyPipe` says that the author accepts that the shell may not report a command that fails in a pipe. */
-  case Capture(andOr: AndOr, anyPipe: Boolean)
+  /** `$(...)` */
+  case Capture(andOr: AndOr, status: PipeStatus)
   case Arith(expr: ArithExpr)
+
+  /** `$'...'` of Bash. `escaped` is what stands between the quotes. */
+  case AnsiC(escaped: String)
+
+  /** `${name[index]}` of Bash. The index is arithmetic, because Bash calculates with it: a text would run the commands in it. */
+  case ArrayElem(name: String, ownerScopeId: ScopeId, index: ArithExpr)
+
+  /** `${#name[@]}` of Bash. */
+  case ArrayLen(name: String, ownerScopeId: ScopeId)
+
+  /** `${BASH_SOURCE[0]}` */
+  case BashSource0
 
   /** The name of a function as a text, for a command that will call it. The script holds the function, as if it called it itself. */
   case FnName(fn: FnDef)
@@ -115,10 +138,13 @@ private[emitsh] enum ArgItem:
   /** Every positional argument, each kept as one word. */
   case AllPositional
 
+  /** Every element of an array of Bash, each kept as one word. */
+  case AllArray(name: String, ownerScopeId: ScopeId)
+
   /** The whole argument, if it is written in the script. */
   def literal: Option[String] = this match
-    case Single(word)  => word.literal
-    case AllPositional => None
+    case Single(word)                   => word.literal
+    case AllPositional | AllArray(_, _) => None
 
 private[emitsh] enum Fd:
   case Stdin, Stdout, Stderr
@@ -134,6 +160,13 @@ private[emitsh] enum Redirect:
 
   /** Left is a text in which nothing is expanded, and Right one in which the values are. */
   case HereDoc(fd: Fd, delimiter: String, body: Either[String, Word])
+
+  /** `<<<word` of Bash. */
+  case HereString(fd: Fd, word: Word)
+
+  /** `< <(commands)` and `> >(commands)` of Bash, which runs them in a copy of itself and forgets their status. */
+  case ProcSubIn(fd: Fd, andOr: AndOr)
+  case ProcSubOut(fd: Fd, andOr: AndOr)
 
 /** A command that can have redirections of its own. */
 private[emitsh] sealed trait Redirectable:
@@ -187,6 +220,14 @@ private[emitsh] enum Cond:
   case StrCmp(left: Word, eq: Boolean, right: Word)
 
   case NumCmp(left: Word, op: NumOp, right: Word)
+
+  /** `[[ value == pattern ]]` of Bash. */
+  case BashGlobMatch(value: Word, pattern: CasePattern)
+
+  /** `[[ value =~ $regex ]]` of Bash. The regex is a parameter, because Bash takes one that is written in place, or in quotes, for
+    * something else.
+    */
+  case BashRegexMatch(value: Word, regex: WordPart.VarRef | WordPart.SpecialParam)
   case Succeeds(andOr: AndOr)
   case Not(inner: Cond)
   case And(left: Cond, right: Cond)
@@ -216,6 +257,15 @@ private[emitsh] enum Stmt:
 
   /** A new value for a variable; `ownerScopeId` is the scope that declared it. */
   case Reassign(name: String, ownerScopeId: Option[ScopeId], value: AssignRhs)
+
+  /** `name=(items)` of Bash, which declares the array. `isNumber` is that of [[Assign]], for its elements. */
+  case ArrayDecl(name: String, scopeId: ScopeId, items: List[ArgItem], isNumber: Boolean)
+
+  /** `name+=(items)` */
+  case ArrayAppend(name: String, ownerScopeId: ScopeId, items: List[ArgItem])
+
+  /** `name[index]=value` */
+  case ArraySet(name: String, ownerScopeId: ScopeId, index: ArithExpr, value: Word)
 
   /** `name=$?`, which declares the variable if `isDecl`. A statement, because every command overwrites `$?`. */
   case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean)

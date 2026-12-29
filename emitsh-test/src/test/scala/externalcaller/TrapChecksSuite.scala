@@ -236,6 +236,18 @@ class TrapChecksSuite extends AnyFunSuite:
       accepted { sh(cmd("trap", "", "TERM")); wait }
     accepted { onTrap(Signal.TERM)(sh(trueCmd)); define("x", capture(cmd("cat"))); () }
 
+  test("AR-8: a script that makes PATH readonly has no cleanup that could set it"):
+    def makes(lock: Command[?]) = script { mktempDir("a"); sh(lock) }
+    for lock <- List(cmd("readonly", "PATH"), cmd("readonly", "PATH=/bin"), cmd("command", "readonly", "PATH")) do
+      check(makes(lock), "script:main", TrapConflict)("makes PATH readonly", "find rm at the end")
+      HostAssert.assertCompiles(script(sh(lock)))
+    def inBash(lock: Command[?]) = Target.Bash32.withCaps(Caps.mktemp).script { mktempDir("a"); sh(lock) }
+    for lock <- List(cmd("declare", "-r", "PATH"), cmd("typeset", "-xr", "PATH=/bin")) do
+      check(inBash(lock), "script:main", TrapConflict)("makes PATH readonly")
+    HostAssert.assertCompiles(inBash(cmd("declare", "-x", "PATH=/bin")))
+    HostAssert.assertCompiles(makes(cmd("readonly", "other")))
+    HostAssert.assertCompiles(makes(cmd("export", "PATH=/bin")))
+
   test("CR-5: emitCommandGuard is refused where the script changes PATH, and does without what it cannot judge"):
     val guard   = CompileConfig(emitCommandGuard = true)
     val here    = envVar[Str]("PATH")

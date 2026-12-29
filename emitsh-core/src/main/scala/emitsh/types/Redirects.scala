@@ -24,6 +24,10 @@ private[emitsh] object HereDoc:
 
   def checkExpanded(body: Ast.Word): Unit =
     val nodes = Ast.Tree.all(List(body)).toList
+    for case WordPart.AnsiC(escaped) <- nodes if Ast.AnsiC.decode(escaped).isEmpty do
+      refuse(
+        s"this here-document holds $$'$escaped', with a byte that is no character of ASCII, and Bash does not know these quotes there."
+      )
     if texts(body).exists(_.contains('\u0001')) then
       refuse("this here-document holds the character U+0001, which Bash 3.2 drops there.")
     for case WordPart.ParamExpand(_, op) <- nodes; word <- Ast.Tree.operand(op); text <- texts(word) do
@@ -40,11 +44,15 @@ private[emitsh] object HereDoc:
     for case Ast.Redirect.HereDoc(_, _, body) <- Ast.Tree.all(List(commands)) do
       if body.fold(Iterator(_), literals).exists(_.exists("'\"()`\\".contains(_))) then
         refuse(
-          "this capture has a here-document with a quote, a parenthesis, a backtick or a backslash in its text, and Bash 3.2, the sh " +
+          "this capture or process substitution has a here-document with a quote, a parenthesis, a backtick or a backslash in its text, and Bash 3.2, the sh " +
             "of macOS, cannot find the end of such a capture."
         )
 
-  private def texts(word: Ast.Word): List[String]        = word.parts.collect { case WordPart.Lit(text) => text }
-  private def literals(node: Ast.Node): Iterator[String] = Ast.Tree.all(List(node)).collect { case WordPart.Lit(text) =>
-    text
+  private def texts(word: Ast.Word): List[String] = word.parts.collect {
+    case WordPart.Lit(text)      => text
+    case WordPart.AnsiC(escaped) => Ast.AnsiC.decode(escaped).getOrElse("")
+  }
+  private def literals(node: Ast.Node): Iterator[String] = Ast.Tree.all(List(node)).collect {
+    case WordPart.Lit(text)      => text
+    case WordPart.AnsiC(escaped) => Ast.AnsiC.decode(escaped).getOrElse("")
   }

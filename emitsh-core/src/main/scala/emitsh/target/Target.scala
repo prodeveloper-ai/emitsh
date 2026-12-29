@@ -222,6 +222,6 @@ object Target:
   */
 inline def script(inline body: Builder[Nothing, Nothing] ?=> Unit): Nothing =
   scala.compiletime.error(
-    "A script must declare its target, and there is no default (PR-1). " +
+    "A script must declare its target, and there is no default. " +
       "Write Target.Posix2017.script for any POSIX sh, or Target.Bash32.script for Bash 3.2 and newer."
   )

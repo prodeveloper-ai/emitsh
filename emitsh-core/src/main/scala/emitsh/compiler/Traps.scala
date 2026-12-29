@@ -29,6 +29,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     if script.isLibrary then inLibrary()
     else
       conflicts()
+      lockedPath()
       repeatedFolders()
       goesOnInside()
       interrupted()
@@ -54,6 +55,20 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
         fn,
         "Leave the trap to the script that calls the function. Let the function take a folder for temporary files as an argument.",
       )
+
+  /** The cleanup gives PATH back its first value to find `rm`, and cannot if the variable is readonly. */
+  private def lockedPath(): Unit =
+    if folders.nonEmpty then
+      for
+        (fn, body) <- bodies
+        if Tree.all(body).exists { case cmd: Pipeline.Cmd => Invocation.of(cmd).locks("PATH"); case _ => false }
+      do
+        error(
+          ErrorCode.TrapConflict,
+          "this makes PATH readonly, and the cleanup of mktempDir could not set it to find rm at the end",
+          fn,
+          "Leave PATH as it can be changed: envVar[Str](\"PATH\") := ... sets it for the whole script.",
+        )
 
   private def conflicts(): Unit =
     if folders.nonEmpty then
@@ -84,13 +99,25 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
           "Write one onTrap for the signal, with all that it has to do. What depends on how far the script has come can ask for a variable.",
         )
 
-  /** In a shell without arrays each folder has one variable that remembers it, so its line can run only once. */
+  /** In a shell without arrays each folder has one variable that remembers it, so its line can run only once. Bash adds each folder to
+    * a list, and takes the last one of it for the variable. A trap between the two could put another folder there.
+    */
   private def repeatedFolders(): Unit =
-    val runs = Runs.of(script)
+    val runs      = Runs.of(script)
+    val hasArrays = Startup.hasArrays(script.targetId)
+    val inTraps   = trapped
     for (fn, dir) <- folders do
       val site = Runs.sites(fn.fold(script.main)(_.body)).find(_.node eq dir)
       val many = fn.map(f => runs.count(f)).getOrElse(1) > 1
-      if site.exists(_.repeats) || many then
+      if hasArrays && (inTraps.nodes.exists(_ eq dir) || fn.exists(f => inTraps.functions(f.name))) then
+        error(
+          ErrorCode.RepeatedPosixTempDir,
+          s"mktempDir(\"${dir.prefix}\") can run in a trap, between any two commands of the script, also while the script makes another " +
+            "folder, which it would then take for its own",
+          fn,
+          "Make the folder before the trap, in the script itself, and use the variable in the trap.",
+        )
+      else if !hasArrays && (site.exists(_.repeats) || many) then
         val why =
           if site.exists(_.repeats) then "stands in a loop or a trap"
           else s"stands in the function \"${fn.fold("")(_.name)}\", which can be called more than once"
@@ -105,11 +132,20 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
       if site.exists(_.inCopy) || fn.exists(runs.inCopy) then
         error(
           ErrorCode.SubshellTempDir,
-          s"mktempDir(\"${dir.prefix}\") runs in a subshell, a capture, a pipe or a background job. That is a copy of the shell, and the " +
+          s"mktempDir(\"${dir.prefix}\") runs in a subshell, a capture, a pipe or a background job, or in a process substitution. That is a copy of the shell, and the " +
             "script would not know the folder and not remove it",
           fn,
           "Write mktempDir before it, in the script itself, and use the variable inside. A function gets the folder as an argument.",
         )
+
+  /** The nodes in the actions of traps, and the functions that a trap can call. */
+  private lazy val trapped: Traps.Trapped =
+    val nodes = bodies.flatMap((fn, body) => Tree.all(body).filter(node => changeOf(fn, node).exists(_.sets)))
+      .flatMap(node => Tree.all(List(node)))
+    val called = nodes.collect:
+      case Pipeline.CallFn(fn, _, _) => fn
+      case WordPart.FnName(fn)       => fn
+    Traps.Trapped(nodes, functions.reachable(called).map(_.name).toSet)
 
   /** After its action the script goes on where the signal found it, which can be in the middle of the very function that the action
     * calls, and a shell without `local` has the variables of a function once.
@@ -125,7 +161,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
         // The action of a plain trap command is a function that it gets by its name.
         case _ =>
           Tree.all(List(node)).collect { case WordPart.FnName(f) => f }.filterNot(f => endsScript(f.body)).toList
-      called <- functions.reachable(calls).find(f => Tree.definitions(f.body).nonEmpty)
+      called <- functions.reachable(calls).find(f => !Transform.hasLocal(f) && Tree.definitions(f.body).nonEmpty)
     do
       error(
         ErrorCode.RecursivePosixLocals,
@@ -235,6 +271,8 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     errors += ScriptError(code, message, fn.fold("script:main")(f => s"fn:${f.name}"), hint)
 
 private[compiler] object Traps:
+  private final case class Trapped(nodes: List[Node], functions: Set[String])
+
   /** The signals that the script handles itself when it has temporary folders. The one that is left out is QUIT, which a person sends
     * to look at what a program leaves behind.
     */
@@ -281,6 +319,8 @@ private[compiler] object Runs:
       case (pipe: Pipeline.Pipe) :: rest            => walk(rest, Tree.children(pipe).map(List(_)).reverse ::: copies)
       case (job: Stmt.Background) :: rest           => walk(rest, Tree.children(job) :: copies)
       case (capture: WordPart.Capture) :: rest      => walk(rest, Tree.children(capture) :: copies)
+      case Redirect.ProcSubIn(_, commands) :: rest  => walk(rest, List(commands) :: copies)
+      case Redirect.ProcSubOut(_, commands) :: rest => walk(rest, List(commands) :: copies)
       case node :: rest                             =>
         found += node
         walk(Tree.children(node) ::: rest, copies)
@@ -299,7 +339,8 @@ private[compiler] object Runs:
       case Stmt.Subshell(body, redirects)              => copied(body) ::: as(redirects)
       case node @ (Stmt.Background(_, _, _) | Pipeline.Pipe(_, _) | WordPart.Capture(_, _)) =>
         copied(Tree.children(node))
-      case node => as(Tree.children(node))
+      case node @ (Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _)) => copied(Tree.children(node))
+      case node                                                          => as(Tree.children(node))
 
   def of(script: LinkedScript): Runs =
     val counts = mutable.Map.empty[String, Int].withDefaultValue(0)

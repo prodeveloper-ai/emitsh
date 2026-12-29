@@ -25,7 +25,7 @@ import emitsh.types.Cond
 @implicitNotFound(
   "This construct or library requires target ${T} with capabilities ${C}, " +
     "which the enclosing block does not provide. Choose a target that includes " +
-    "it or opt in with withCaps; a target is never widened silently (PR-3..PR-5)."
+    "it or opt in with withCaps; a target is never widened silently."
 )
 final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
     private[emitsh] val targetId: TargetId,

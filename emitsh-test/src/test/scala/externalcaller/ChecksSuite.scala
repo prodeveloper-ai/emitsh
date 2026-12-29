@@ -440,7 +440,7 @@ class ChecksSuite extends AnyFunSuite:
         // A file that cannot be written, and a text that is no number.
         define("v", capture(echo("x").redirectStderr(file) | cmd("b"))),
         define("v", capture(printf("%d", "x") | cmd("b"))),
-        define("v", capture(cmd("printf", outside.orDefault("%d"), "%s") | cmd("b"))),
+        define("v", capture(cmd("printf", "--", outside.orDefault("%d"), "%s") | cmd("b"))),
       )
     do refused(hidden, HiddenPipeFailure)()
     for shown <- List[Body](
