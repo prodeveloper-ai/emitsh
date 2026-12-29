@@ -1,6 +1,7 @@
 package emitsh.macros
 
 import scala.quoted.*
+import emitsh.Product
 import emitsh.target.{Capability, Mktemp}
 import emitsh.types.{Num, Path, Silent, Str}
 
@@ -22,8 +23,58 @@ object TypeMacro:
     val meant = concrete(TypeRepr.of[A], refuse)
     if meant =:= TypeRepr.of[Str] && !isOpaque(TypeRepr.of[A]) then refuse("Str is any text, so pass the string itself")
     if meant <:< TypeRepr.of[Num] || meant <:< TypeRepr.of[Path] || meant <:< TypeRepr.of[Silent] then
-      refuse("Num, Path and Silent carry guarantees of emitsh that an unchecked text cannot give")
+      refuse(s"Num, Path and Silent carry guarantees of ${Product.name} that an unchecked text cannot give")
     Checked.certify(value)
+
+  /** The rule that lets an author say what a command prints: `A` is one known type, and no number. */
+  sealed trait Claimable[A <: Str]
+
+  /** The rule that lets an author say what an argument or a variable of the environment holds: as [[Claimable]], and not
+    * Silent either, which is said of commands.
+    */
+  sealed trait Readable[A <: Str]
+
+  /** Checks the type in `call[A]`, such as `typedCmd[A]`. The token has to have a value, and that is the name of the call. */
+  inline def checkClaimable[A <: Str](inline call: String): Checked[Claimable[A], String] = ${ claimable[A]('call) }
+  inline def checkReadable[A <: Str](inline call: String): Checked[Readable[A], String]   = ${ readable[A]('call) }
+
+  def claimable[A <: Str: Type](call: Expr[String])(using Quotes): Expr[Checked[Claimable[A], String]] =
+    claimed[A](
+      call.valueOrAbort,
+      "what a program prints",
+      "Name the type of what the program prints: typedCmd[Str](...) for any text, or a more exact one such as typedCmd[Path](...)",
+      "val n = define(\"n\", parseNum(capture(cmd(...))) orElse exit(1))",
+    )
+    Checked.certify(call)
+
+  def readable[A <: Str: Type](call: Expr[String])(using Quotes): Expr[Checked[Readable[A], String]] =
+    import quotes.reflect.*
+    val (what, example, read) = call.valueOrAbort match
+      case "arg" => ("an argument", "arg[Str](1) for any text, or a more exact one such as arg[Path](1)", "arg[Str](1)")
+      case _ =>
+        ("a variable of the environment", "envVar[Str](\"NAME\") for any text, or a more exact one such as envVar[Path](\"HOME\")", "envVar[Str](\"NAME\")")
+    val advice = s"Name the type of the value: $example"
+    val meant  = claimed[A](call.valueOrAbort, what, advice, s"val n = define(\"n\", parseNum($read) orElse exit(1))")
+    if meant <:< TypeRepr.of[Silent] then
+      report.errorAndAbort(s"${call.valueOrAbort}[${name[A]}] is refused: Silent is said of a command that prints nothing. $advice.")
+    Checked.certify(call)
+
+  /** The class behind `A`, unless it is a number or not known. */
+  private def claimed[A <: Str: Type](call: String, what: String, advice: String, number: String)(using
+      Quotes
+  ): quotes.reflect.TypeRepr =
+    import quotes.reflect.*
+    def refuse(why: String): Nothing = report.errorAndAbort(
+      s"$call[${name[A]}] is refused: $why. $advice. A generic helper must be an `inline def`, so that the type is known here."
+    )
+    val meant = concrete(TypeRepr.of[A], refuse)
+    if meant <:< TypeRepr.of[Num] then
+      report.errorAndAbort(
+        s"$call[${name[A]}] is refused: $what can be any text, and Bash runs the commands in a text such as n[$$(id)] when it " +
+          s"calculates with it. Read it as text and check it in the script: $number. In place of orElse, " +
+          "`orDefault 4` goes on with another number."
+      )
+    meant
 
   /** Refuses a type that is not one capability of the caller's own. */
   private[macros] def customCapability[C <: Capability: Type](using Quotes): Unit =
@@ -34,7 +85,7 @@ object TypeMacro:
     )
     val meant = concrete(TypeRepr.of[C], refuse)
     if meant =:= TypeRepr.of[Capability] then refuse("Capability alone names no utility")
-    if meant <:< TypeRepr.of[Mktemp] then refuse("Mktemp belongs to emitsh; opt in to it with Caps.mktemp")
+    if meant <:< TypeRepr.of[Mktemp] then refuse(s"Mktemp belongs to ${Product.name}; opt in to it with Caps.mktemp")
 
   private def name[A: Type](using Quotes): String =
     import quotes.reflect.*

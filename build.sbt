@@ -36,6 +36,17 @@ lazy val emitshCoreTests = (project in file("emitsh-core-tests"))
     ),
   )
 
+/** Benchmark 1. Its script is committed beside its source, for people to read, and a test compares the two. */
+lazy val benchmarkLauncher = (project in file("examples/benchmark-launcher"))
+  .dependsOn(emitshCore, emitshTest % Test)
+  .settings(
+    name           := "benchmark-launcher",
+    publish / skip := true,
+    scalacOptions += "-Werror",
+    libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.20" % Test,
+    Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(emitshCore, emitshTest, emitshCoreTests)
+  .aggregate(emitshCore, emitshTest, emitshCoreTests, benchmarkLauncher)
   .settings(name := "emitsh", publish / skip := true)

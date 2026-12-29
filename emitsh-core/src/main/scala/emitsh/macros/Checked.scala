@@ -1,6 +1,7 @@
 package emitsh.macros
 
 import scala.quoted.*
+import emitsh.Product
 
 /** A value that passed the check named by `Rule`, such as `Checked[IdentMacro.VarName, String]`. Only the
   * macros of this package make one, so a method that takes it knows that the check was made. `Rule` is
@@ -21,7 +22,7 @@ object Checked:
     private[emitsh] def proven: V =
       if checked.asInstanceOf[AnyRef] eq null then
         throw IllegalArgumentException(
-          "a value that emitsh checks while compiling is null, so it was never checked: write it as a literal in the " +
+          s"a value that ${Product.name} checks while compiling is null, so it was never checked: write it as a literal in the " +
             "call, and do not pass a token of emitsh.macros around by hand"
         )
       else checked

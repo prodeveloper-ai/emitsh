@@ -22,10 +22,8 @@ final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
     * operation that this target refuses would go to the outer script in silence.
     */
   def script(using Outermost)(body: Builder[T, C] ?=> Unit): Script[T, C] =
-    val root    = ScopeId.fresh()
-    val builder = new Builder[T, C](targetId, caps, root, root, None)
-    body(using builder)
-    new Script(targetId, caps, root, builder.statements)
+    val root = ScopeId.fresh()
+    new Script(targetId, caps, root, new Builder[T, C](targetId, caps, root, root, None).complete(body))
 
 /** Evidence that no script or block is being written here. */
 @implicitNotFound(

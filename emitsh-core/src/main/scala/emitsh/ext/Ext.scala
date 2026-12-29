@@ -1,7 +1,5 @@
 package emitsh.ext
 
-import scala.annotation.implicitNotFound
-import scala.util.NotGiven
 import emitsh.ast as Ast
 import emitsh.macros.{Checked, IdentMacro, TypeMacro}
 import emitsh.target.{CapEntry, CapSpec, Capability}
@@ -10,36 +8,26 @@ import emitsh.types.*
 // What a library needs to wrap a command-line tool. A wrapper states what the tool prints and what the
 // host must have; emitsh cannot verify either claim.
 
-/** Proof that a type was given. Left out, it would be inferred as Nothing, which is below Silent too, so
-  * `typedCmd("ls") && next` would claim that `ls` prints nothing.
-  */
-@implicitNotFound(
-  "typedCmd needs the type of what the program prints: write typedCmd[Str](...) for any text, or a more " +
-    "exact type such as typedCmd[Path](...)."
-)
-type Stated[A <: Str] = NotGiven[A =:= Nothing]
-
-/** A command that prints an `A`. The type is always written: `typedCmd[Path]("pwd", "-P")`.
+/** A command that prints an `A`. The type is always written: `typedCmd[Path]("pwd", "-P")`. The program is a name, or a path
+  * that is known only when the script runs.
   *
-  * It is the author's claim, which nothing verifies. A generic helper that passes its own type parameter on,
-  * as in `def tool[A <: Str](arg: String) = typedCmd[A]("tool", arg)`, also gives up the check that the type
-  * is written: `tool("x")` compiles, as a command that prints nothing.
+  * The type is the author's claim, which nothing verifies. So it cannot be a number: Bash runs the commands in a text
+  * that it calculates with, and only `parseNum` tells whether the text is a number. A generic helper that passes its own
+  * type on is an `inline def`.
   */
-def typedCmd[A <: Str](program: String, args: WordArg*)(using Stated[A]): Command[A] =
-  command(Ast.Word.lit(program), args)
+inline def typedCmd[A <: Str](program: String | Expr[Path], args: WordArg*): Command[A] =
+  checkedTypedCmd(TypeMacro.checkClaimable[A]("typedCmd"), program, args*)
 
-/** A command that prints an `A`, for a program whose path is known only when the script runs. */
-def typedCmd[A <: Str](program: Expr[Path], args: WordArg*)(using Stated[A]): Command[A] =
-  command(program.word, args)
+/** What [[typedCmd]] expands to in the caller's code; only its check can make the token. */
+def checkedTypedCmd[A <: Str](claim: Checked[TypeMacro.Claimable[A], String], program: String | Expr[Path], args: WordArg*): Command[A] =
+  claim.proven
+  Command.of(wordOf(program), args)
 
 /** A command that prints nothing on standard output. */
-def silentCmd(program: String, args: WordArg*): Command[Silent] = command(Ast.Word.lit(program), args)
+def silentCmd(program: String, args: WordArg*): Command[Silent] = Command.of(Ast.Word.lit(program), args)
 
 /** A command that prints nothing, for a program whose path is known only when the script runs. */
-def silentCmd(program: Expr[Path], args: WordArg*): Command[Silent] = command(program.word, args)
-
-private def command[A <: Str](program: Ast.Word, args: Seq[WordArg]): Command[A] =
-  new Command(Ast.Pipeline.Cmd(Nil, program, args.map(argItem).toList, Nil))
+def silentCmd(program: Expr[Path], args: WordArg*): Command[Silent] = Command.of(program.word, args)
 
 /** A text as a value of a library's own type, such as `typedLit[GitSha]("4b825dc")`. The type must be
   * concrete and must not be one of emitsh (AR-6).

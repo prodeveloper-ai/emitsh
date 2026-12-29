@@ -1,6 +1,7 @@
 package emitsh.test
 
 import java.nio.file.{Files, Path}
+import scala.collection.concurrent.TrieMap
 import scala.jdk.CollectionConverters.*
 
 /** A shell to run scripts in.
@@ -25,6 +26,18 @@ final case class Shell(
   /** The version the shell reports, when the matrix pins one. */
   def reportedVersion: Option[String] =
     versionProbe.map((probe, _) => TempDir("emitsh-version")(d => exec(List("sh", "-c", probe), d, Map.empty, "").stdout.trim))
+
+  /** PATH as the shell has it, which in a container is not the one of this machine. */
+  private[test] lazy val searchPath: String = ask("printf %s \"$PATH\"")
+
+  private val withoutPath = TrieMap.empty[String, Boolean]
+
+  /** Whether the shell runs this command itself. `command -v` prints a path for any other. */
+  private[test] def runsWithoutPath(name: String): Boolean =
+    withoutPath.getOrElseUpdate(name, ask("command -v -- \"$1\" || :", name).headOption.exists(_ != '/'))
+
+  private def ask(script: String, args: String*): String =
+    TempDir("emitsh-ask")(d => exec(program ::: "-c" :: script :: "sh" :: args.toList, d, Map.empty, "").stdout.trim)
 
   private def exec(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
     container match

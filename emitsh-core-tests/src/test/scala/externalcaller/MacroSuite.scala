@@ -76,9 +76,33 @@ class MacroSuite extends AnyFunSuite, CompileChecks:
     accepts("""IdentMacro.checkVarName[Posix2017]("done")""")
 
   test("a check reaches the literal through an inline method, as in the operations of the DSL"):
-    assert(defineLike[Posix2017]("ok").name == "ok")
-    refuses("""defineLike[Posix2017]("not ok")""")("\"not ok\" is not a valid shell variable name")
-    refuses("defineLike[Posix2017](dynamic)")("must be a string literal")
+    accepts("""Target.Posix2017.script { define("ok", 1) }""")
+    refuses("""Target.Posix2017.script { define("not ok", 1) }""")("\"not ok\" is not a valid shell variable name")
+    refuses("""Target.Posix2017.script { define("UID", "0") }""")("read-only in Bash")
+    refuses("Target.Posix2017.script { define(dynamic, 1) }")("must be a string literal")
+    accepts("Target.Posix2017.script { emitsh.exit(255) }")
+    refuses("Target.Posix2017.script { emitsh.exit(256) }")("exit status 256 is outside 0 to 255")
+
+  test("SR-4: a variable of the environment can be read whatever its name, if it is a name"):
+    accepts("""envVar[Path]("HOME")""")
+    accepts("""envVar[Str]("UID")""")
+    accepts("""envVar[Path]("PWD")""")
+    refuses("""envVar[Str]("MY-VAR")""")("\"MY-VAR\" is not a valid name for an environment variable")
+    refuses("envVar[Str](dynamic)")("must be a string literal")
+    refuses("""envVar[Str]("_emitsh_x")""")("reserved for code that emitsh generates")
+
+  test("FR-6: a command can be given a variable that a script cannot assign for itself"):
+    accepts("""cmd("make").withEnv("PWD", "/x").withEnv("IFS", ",").withEnv("RANDOM", 4)""")
+    refuses("""Target.Posix2017.script { define("PWD", "/x") }""")("the shell sets it for its own use")
+
+  test("FR-6: a command cannot be given what the shell does not let through"):
+    refuses("""cmd("id").withEnv("UID", 0)""")("\"UID\" cannot be set for a command", "read-only in Bash", "through env")
+    refuses("""cmd("id").withEnv("SHELLOPTS", "x")""")("read-only in Bash")
+    refuses("""cmd("id").withEnv("_", "x")""")("Bash uses the name itself and does not pass the value on")
+    refuses("""cmd("id").withEnv("GROUPS", "x")""")("does not pass the value on")
+    refuses("""cmd("id").withEnv("a b", "x")""")("\"a b\" is not a valid name for an environment variable")
+    refuses("""cmd("id").withEnv(dynamic, "x")""")("must be a string literal")
+    refuses("""cmd("id").withEnv("_emitsh_x", "x")""")("reserved for code that emitsh generates")
 
   test("SR-9: a literal exit status is 0 to 255"):
     accepts("LiteralMacro.checkExitCode(0)")

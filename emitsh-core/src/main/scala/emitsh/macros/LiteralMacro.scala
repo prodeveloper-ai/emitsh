@@ -2,11 +2,13 @@ package emitsh.macros
 
 import scala.annotation.tailrec
 import scala.quoted.*
+import emitsh.types.{NonZero, NumArg}
 
 /** Checks of literal values while the caller's code compiles. */
 object LiteralMacro:
   // The rules a literal can be Checked by.
   sealed trait ExitCode
+  sealed trait Divisor
   sealed trait HereDocDelimiter
   sealed trait AnsiCText
 
@@ -14,6 +16,11 @@ object LiteralMacro:
     * compiled to shell.
     */
   inline def checkExitCode(inline code: Int): Checked[ExitCode, Int] = ${ exitCode('code) }
+
+  /** What `/` and `%` divide by: a number that is known here and is not zero, or a NonZero. An Int that is no literal is
+    * checked when the script is compiled to shell.
+    */
+  inline def checkDivisor(inline divisor: NumArg): Checked[Divisor, NumArg] = ${ LiteralMacro.divisor('divisor) }
 
   /** The delimiter of a here-document whose body is not text known here. */
   inline def checkHereDoc(inline delimiter: String): Checked[HereDocDelimiter, String] = ${ hereDocDelimiter('delimiter) }
@@ -32,6 +39,20 @@ object LiteralMacro:
       refuse(s"exit status $n is outside 0 to 255, the range the shell has. Choose a status in that range.", code)
     }
     Checked.certify(code)
+
+  def divisor(value: Expr[NumArg])(using Quotes): Expr[Checked[Divisor, NumArg]] =
+    import quotes.reflect.*
+    value match
+      case '{ $number: Int } if number.value.contains(0) => refuse("this divides by zero, which has no result. Divide by a number that is not zero, or leave the division out.", value)
+      case _                                             => ()
+    if !(value.asTerm.underlyingArgument.tpe.widen <:< TypeRepr.of[Int | emitsh.types.Expr[NonZero]]) then
+      refuse(
+        "the divisor is known only when the script runs, and it could be zero. Bash does not stop at a division by zero, even " +
+          "under set -e: it goes on with the old value. Check in the script that the number is not zero, and then write " +
+          "50 / unsafeNonZero(n) in place of 50 / n. A divisor that is known now is written as a number, as in n / 2.",
+        value,
+      )
+    Checked.certify(value)
 
   def hereDocDelimiter(delimiter: Expr[String])(using Quotes): Expr[Checked[HereDocDelimiter, String]] =
     val d = Literals.string(delimiter, "here-document delimiter")

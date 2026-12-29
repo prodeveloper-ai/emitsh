@@ -23,7 +23,7 @@ object ShellCheck:
         .flatMap(_.linesIterator.collectFirst { case s"version: $v" => v })
     }
 
-  /** Checks a script that lies in `dir`, as `dialect`, `sh` or `bash`; None when there is no ShellCheck. */
-  def check(script: Path, dialect: String): Option[ExecResult] =
-    val dir = script.getParent
-    program(dir).map(p => Exec.run(p ++ List("-s", dialect, script.toString), dir, Map.empty, ""))
+  /** Checks scripts that lie in one directory, as `dialect`, `sh` or `bash`; None when there is no ShellCheck. */
+  def check(dialect: String, scripts: Path*): Option[ExecResult] =
+    val dir = scripts.head.getParent
+    program(dir).map(p => Exec.run(p ++ List("-s", dialect) ++ scripts.map(_.toString), dir, Map.empty, ""))

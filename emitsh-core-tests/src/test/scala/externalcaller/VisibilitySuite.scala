@@ -45,6 +45,24 @@ class VisibilitySuite extends AnyFunSuite:
     refused(s"""val v = new ArrayVar[Str]("x", $scope)""", "private[emitsh] constructor ArrayVar can only be accessed from package emitsh")
     refused("""val v = new PositionalParam[Path](1)""", "private[emitsh] constructor PositionalParam can only be accessed from package emitsh")
 
+  test("SR-3: a variable cannot be used before the line that defines it"):
+    compiles("""val s = Target.Posix2017.script:
+               |  val dir = define("dir", capture(cd(path("/tmp")) && pwd()) orElse exit(1))
+               |  run(cmd("ls", "-l", dir / "sub", allArgs).withEnv("LC_ALL", "C"))
+               |  dir := path("/")
+               |  exit(0)""".stripMargin)
+    refused("""val s = Target.Posix2017.script:
+              |  run(cmd("ls", dir))
+              |  val dir = define("dir", "/tmp")""".stripMargin, "forward reference to dir extends over the definition of dir")
+    refused("""val s = Target.Posix2017.script:
+              |  val dir = define("dir", str"$dir/sub")""".stripMargin, "Recursive value dir needs type")
+    refused("""val s = Target.Posix2017.script:
+              |  val dir: Var[Str] = define("dir", str"$dir/sub")
+              |  run(pwd())""".stripMargin, "forward reference to dir extends over the definition of dir")
+
+  test("SR-3: a script cannot declare a variable without a value"):
+    refused("""val s = Target.Posix2017.script { val dir = define("dir") }""", "missing argument for parameter value of method define")
+
   test("the constructors behind a target are out of reach"):
     refused("""val t = new Target[Bash32, Mktemp](TargetId.Posix2017, Caps.mktemp)""", "private[emitsh] constructor Target can only be accessed from package emitsh")
     refused("""val c = new CapSpec[Mktemp](Vector.empty)""", "private[emitsh] constructor CapSpec can only be accessed from package emitsh")
@@ -59,6 +77,8 @@ class VisibilitySuite extends AnyFunSuite:
     refused("""val c = new RedirectSpec(null)""", "private[emitsh] constructor RedirectSpec can only be accessed from package emitsh")
     refused("""val c = new Capture[Path](null)""", "private[emitsh] constructor Capture can only be accessed from package emitsh")
     refused("""val c = new WithFallback[Path](null, Nil)""", "private[emitsh] constructor WithFallback can only be accessed from package emitsh")
+    refused("""val c = new NumCheck(null, false)""", "private[emitsh] constructor NumCheck can only be accessed from package emitsh")
+    refused("""val c = new CheckedNum(null, false, null)""", "private[emitsh] constructor CheckedNum can only be accessed from package emitsh")
     refused("""val e = new emitsh.types.WordExpr[Num](null)""", "can only be accessed from package emitsh")
     refused("""class Mine extends Expr[Num]""", "Cannot extend sealed trait Expr")
     refused("""class Mine extends Spread[Str]""", "Cannot extend sealed trait Spread")
@@ -67,7 +87,7 @@ class VisibilitySuite extends AnyFunSuite:
   test("the AST and the statements of a block are out of reach"):
     refused("""val w = new emitsh.ast.Word(Nil)""", "can only be accessed from package emitsh")
     refused("""def f(b: Builder[Posix2017, Capability]) = b.emit(null)""", "private[emitsh] method emit can only be accessed from package emitsh")
-    refused("""def f(b: Builder[Posix2017, Capability]) = b.statements""", "private[emitsh] method statements can only be accessed from package emitsh")
+    refused("""def f(b: Builder[Posix2017, Capability]) = b.complete(())""", "private[emitsh] method complete can only be accessed from package emitsh")
     refused("""def f(s: Script[Posix2017, Capability]) = s.main""", "private[emitsh] value main can only be accessed from package emitsh")
 
   test("a token of a macro cannot be made by hand"):
@@ -80,6 +100,9 @@ class VisibilitySuite extends AnyFunSuite:
     refused("""val n: Checked[LiteralMacro.ExitCode, Int] = 300""", "Required: emitsh.macros.Checked[emitsh.macros.LiteralMacro.ExitCode", macros)
     refused("""val n: Checked[LiteralMacro.HereDocDelimiter, String] = "a b"""", "Required: emitsh.macros.Checked[emitsh.macros.LiteralMacro.HereDocDelimiter", macros)
     refused("""val n: Checked[LiteralMacro.AnsiCText, String] = "x"""", "Required: emitsh.macros.Checked[emitsh.macros.LiteralMacro.AnsiCText", macros)
+    refused("""val d: Checked[LiteralMacro.Divisor, Int] = 0""", "Required: emitsh.macros.Checked[emitsh.macros.LiteralMacro.Divisor", macros)
+    refused("""val r: Checked[TypeMacro.Readable[Num], String] = "arg"""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.Readable[", macros)
+    refused("""val c: Checked[TypeMacro.Claimable[Num], String] = "x"""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.Claimable[", macros)
     refused("""val p: Checked[TypeMacro.CustomStr[Num], String] = "x"""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.CustomStr[", macros)
 
   test("a token of one kind or type does not pass for another"):
@@ -87,10 +110,20 @@ class VisibilitySuite extends AnyFunSuite:
     refused("""val n: Checked[IdentMacro.FnName, String] = IdentMacro.checkVarName[Posix2017]("if")""", "Required: emitsh.macros.Checked[emitsh.macros.IdentMacro.FnName", macros)
     compiles("""val e: Expr[GitSha] = ext.checkedLit(TypeMacro.checkCustomStr[GitSha]("x"))""", macros)
     refused("""val e: Expr[Num] = ext.checkedLit(TypeMacro.checkCustomStr[GitSha]("x"))""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.CustomStr[emitsh.types.Num]", macros)
+    compiles("""val a = emitsh.dsl.checkedArg[Str](TypeMacro.checkReadable[Str]("arg"), 1)""", macros)
+    refused("""val a = emitsh.dsl.checkedArg[Num](TypeMacro.checkReadable[Str]("arg"), 1)""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.Readable[emitsh.Num]", macros)
+    refused("""val c = ext.checkedTypedCmd[Num](TypeMacro.checkClaimable[Silent]("typedCmd"), "x")""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.Claimable[emitsh.Num]", macros)
+    refused("""val a = emitsh.dsl.checkedArg[Str](TypeMacro.checkClaimable[Str]("arg"), 1)""", "Required: emitsh.macros.Checked[emitsh.macros.TypeMacro.Readable[", macros)
     compiles("""val c = ext.checkedCapability[Timeout](IdentMacro.checkCapId[Timeout]("x"), None)""", macros)
     refused("""val c = ext.checkedCapability[Mktemp](IdentMacro.checkCapId[Timeout]("x"), None)""", "Required: emitsh.macros.Checked[emitsh.macros.IdentMacro.CapId[emitsh.Mktemp]", macros)
 
   test("a macro that refuses stops the real compiler too"):
     refused("""val e = ext.typedLit[Num]("x")""", "typedLit[Num] is refused")
     refused("""val c = ext.declareCapability[Mktemp]("x")""", "Mktemp belongs to emitsh")
+    compiles("""val n = parseNum(arg[Str](1)); val c = ext.typedCmd[Path]("pwd"); val q = argCount / 2""")
+    refused("""val n = arg[Num](1)""", "parseNum(arg[Str](1)) orElse exit(1)")
+    refused("""val n = 50 / argCount""", "50 / unsafeNonZero(n) in place of 50 / n")
+    refused("""val n = lastStatus""", "defineLastStatus(\"status\")")
+    refused("""val c = cd(capture(pwd()))""", "define(\"x\", capture(...) orElse exit(1))")
+    refused("""val c = summon[Conversion[Capture[Str], Expr[Nothing]]](capture(pwd()))""", "A capture cannot stand inside a word")
     refused("val s = script:\n  ()", "A script must declare its target")

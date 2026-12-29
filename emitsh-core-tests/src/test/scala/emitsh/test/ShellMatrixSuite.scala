@@ -27,7 +27,7 @@ class ShellMatrixSuite extends AnyFunSuite:
       val script = Files.write(dir.resolve("s.sh"), "#!/bin/sh\nset -o pipefail\necho ok\n".getBytes("UTF-8"))
       val dash   = ShellMatrix.shells.find(_.id == "dash-ubuntu").get
       assert(dash.run(List(script.toString), dir).exitCode != 0)
-      assert(ShellCheck.check(script, "sh").map(_.exitCode).contains(0))
+      assert(ShellCheck.check("sh", script).map(_.exitCode).contains(0))
     }
 
   test("ShellCheck has the pinned version and reports an unquoted variable"):
@@ -35,5 +35,5 @@ class ShellMatrixSuite extends AnyFunSuite:
     assert(ShellCheck.version.contains("0.12.0"))
     TempDir("emitsh-lint") { dir =>
       val script = Files.write(dir.resolve("s.sh"), "#!/bin/sh\nls $1\n".getBytes("UTF-8"))
-      assert(ShellCheck.check(script, "sh").exists(_.stdout.contains("SC2086")))
+      assert(ShellCheck.check("sh", script).exists(_.stdout.contains("SC2086")))
     }

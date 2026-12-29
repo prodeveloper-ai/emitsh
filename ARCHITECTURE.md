@@ -218,6 +218,16 @@ Because `Builder[+T, +C]` is covariant:
 > to the outer `Builder` for any operation the inner target refuses, and emit it
 > into the outer unit silently.
 >
+> **Only the Open Block Writes:** A helper defined inside a script without a
+> `Builder` of its own holds the one it was defined with, and no type tells from
+> which block it is called: `orElse fail("...")` would write `exit 1` before the
+> assignment. So a `Builder` accepts statements only while its block is the one
+> being written. While a nested block runs, `emit` and `block` on every enclosing
+> `Builder` throw, and so do they after its script or block is complete, where a
+> statement would be lost. The message says to give the helper
+> `(using Builder[...])`. Every method that opens a block does it through
+> `Builder.block`, which also reopens the parent when the body throws.
+>
 > **Null Builders:** Scala lets a caller pass `null` as a `Builder`, which no type
 > can refuse. Statement operations fail on it when they emit; gated operations
 > that only return a value (Section 5.2, `emitsh.bash32.*`) must dereference
@@ -229,25 +239,46 @@ Because `Builder[+T, +C]` is covariant:
 package emitsh.types
 
 trait Str                         // Open! External libs write: trait GitSha extends Str
-sealed trait Num    extends Str
-sealed trait Path   extends Str
-sealed trait Silent extends Str
+sealed trait Num     extends Str
+sealed trait NonZero extends Num  // Divisor for `/` and `%` (FR-3)
+sealed trait Path    extends Str
+sealed trait Silent  extends Str
 
 // Single-word shell expression (covariant)
 sealed trait Expr[+A <: Str]
 
-// Specialized fallible capture subtype - sole owner of `orElse` (SR-7)
+// Fallible capture - NOT a subtype of Expr[A] (SR-7)
 final class Capture[+A <: Str] private[emitsh] (
     private[emitsh] val commands: Ast.AndOr
-) extends Expr[A]:
+):
   infix def orElse[T <: ShellTarget, C <: Capability](using
       Builder[T, C]
   )(fallback: Builder[T, C] ?=> Unit): WithFallback[A] = ... // Supports infix `capture(...) orElse exit(1)`
+  def unsafeInline: Expr[A] = ... // Opt-out: inside a word or argument the shell may ignore the exit status
 
 // Result of Capture.orElse: define and := emit `name=$(...) || fallback` (SR-7)
 final class WithFallback[+A <: Str] private[emitsh] (
     private[emitsh] val capture: Capture[A],
     private[emitsh] val fallback: List[Ast.Stmt],
+)
+
+// Pending runtime validation of a text as a canonical base-10 integer (FR-3, SR-10)
+final class NumCheck private[emitsh] (
+    private[emitsh] val source: Ast.Word,
+    private[emitsh] val trim: Boolean,
+):
+  infix def orElse[T <: ShellTarget, C <: Capability](using
+      Builder[T, C]
+  )(fallback: Builder[T, C] ?=> Unit): CheckedNum = ...   // Must terminate (Stage 3)
+  infix def orDefault[T <: ShellTarget, C <: Capability](using
+      Builder[T, C]
+  )(fallback: Builder[T, C] ?=> NumArg): CheckedNum = ...
+
+// Result of NumCheck.orElse or NumCheck.orDefault: accepted by define and := for Var[Num]
+final class CheckedNum private[emitsh] (
+    private[emitsh] val source: Ast.Word,
+    private[emitsh] val trim: Boolean,
+    private[emitsh] val onInvalid: Ast.NumFallback,
 )
 
 // Covariant supertype for read-only parameter expansions (${v:-w}, ${1:-w}, ${#v}) (SR-2, FR-4)
@@ -289,6 +320,12 @@ sealed trait Spread[+A <: Str]
 val allArgs: Spread[Str] = ...
 ```
 
+`Expr`, `Spread`, `Capture`, `WithFallback`, `NumCheck`, `CheckedNum`, `ArrayVar`,
+and `AndOr` mix in `NoText`, whose
+`toString` throws and names `str"..."`. Scala turns any value into a text, so
+`s"--x=$v"` and `"--x=" + v` compile, and would otherwise write the address of a
+Scala object into the script, another one at every run (`CR-6`).
+
 **Local Authoring Union Types (Least Power - No Global `Conversion`s):**
 
 ```scala
@@ -300,6 +337,24 @@ type NumArg  = Expr[Num] | Int
 - Single-word slots (`define`, `:=`, `Cond`, `matchOn`, `str"..."`, redirection
   paths) accept `Expr[A]` / `Arg` / `NumArg` and **reject `Spread`** at compile
   time (`SR-11`).
+- `define` and `:=` take their value through `Assignable[V, A]` evidence, which
+  accepts `Expr[A]`, `Capture[A]`, `Capture[A] orElse ...`, `CheckedNum` (for
+  `Var[Num]`), any `NumArg` for `Var[Num]`, and any `Arg` for `Var[Str]`. The
+  last two are unions, so `if c then 5 else argCount` fits; they have lower
+  priority, so an `Expr[Path]` still makes a `Var[Path]`. One method with evidence lets `@implicitNotFound` say what fits;
+  overloads would report only that none does. A `NumCheck` without a fallback
+  has a given that aborts with the advice to attach `orElse` or `orDefault`.
+- The companions of `Capture`, `WithFallback`, `NumCheck`, and `CheckedNum` hold
+  an `inline given Conversion[..., Expr[Nothing]]` whose body is
+  `scala.compiletime.error`. It converts nothing: where one of them stands for a
+  word, the author reads which two lines to write in place of a type mismatch.
+- `parseNum(value: Expr[Str] | Capture[Str], trim: Boolean = false): NumCheck`
+  is the only way from text to `Expr[Num]`, because Bash (also as `sh`) runs the
+  commands in a text such as `n[$(id)]` when it calculates with it.
+- `/` and `%` take `Int | Expr[NonZero]`. `unsafeNonZero(n: Expr[Num]):
+  Expr[NonZero]` is the only way to a `NonZero`, and the author answers for a
+  check before it: plain Bash does not stop at a division by zero, even under
+  `set -e`, but skips the command and leaves a variable as it was.
 - Multi-word slots (`cmd`, `ShFn` variadic calls, `forEach`, `setArgs`) accept
   `WordArg` or `Spread[A]`.
 
@@ -373,8 +428,18 @@ final class MergedCmd private[emitsh] (
 final class Command[+A <: Str] private[emitsh] (
     private[emitsh] val node: Ast.Pipeline.Cmd
 ) extends SingleCmd[A]:
-  inline def withEnv(inline name: String, value: Arg): Command[A] // macro validates `name`
+  inline def withEnv(inline name: String, value: Arg): Command[A] // checkCommandEnvName validates `name`
 ```
+
+A `Command` refuses, with an exception where it is built, what no quoting can
+express:
+
+- a literal program name that starts with `%`, which Bash takes for a job;
+- a `withEnv` value that reads a name set earlier on the same command: `dash`,
+  `busybox`, and `bash 5.2` read the new value, `bash 3.2.57` the old one;
+- a `withEnv` value with a capture after an earlier name, because the captured
+  programs would run with that name set, in every shell;
+- `withEnv` on `builtin`, for which `bash --posix` keeps the value.
 
 `&&` and `||` preserve `Silent` via two focused extensions (`SR-6`):
 
@@ -405,9 +470,8 @@ final case class ScopeId(value: Long)
 
 enum ArithExpr:
   case Lit(value: String)
-  case VarRef(name: String, ownerScopeId: Option[ScopeId])
-  case SpecialParam(symbol: String)
-  case Capture(andOr: AndOr)
+  case VarRef(name: String, ownerScopeId: ScopeId)            // Always a local Var[Num]; EnvVar[Num] is refused
+  case SpecialParam(symbol: String)                           // "#", "$", or ShFn Num param "1".."N"
   case Expand(part: WordPart)                                 // (${#v}), (${#arr[@]}), (${arr[i]}), (${v:-0}), RawExpr
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
 
@@ -423,7 +487,7 @@ enum WordPart:
   case Lit(value: String)
   case AnsiC(rawEscaped: String)                              // Bash 3.2+ $'...' (FR-20)
   case VarRef(name: String, ownerScopeId: Option[ScopeId])    // Some = local Var, None = EnvVar
-  case SpecialParam(symbol: String)                           // "0", "1".., "#", "?", "$"
+  case SpecialParam(symbol: String)                           // "0", "1".., "#", "$"
   case ParamExpand(target: VarRef | Int, op: ParamOp)         // FR-2/FR-4 (${v:-w}, ${1:-w}, ${#v})
   case ArrayElem(name: String, ownerScopeId: ScopeId, idx: Word) // Bash 3.2+ ${arr[i]}
   case ArrayLen(name: String, ownerScopeId: ScopeId)             // Bash 3.2+ ${#arr[@]}
@@ -432,7 +496,7 @@ enum WordPart:
   case Arith(expr: ArithExpr)                                 // $((...))
   case RawExpr(snippet: String)                               // IR-3 opt-out
 
-final case class Word(parts: List[WordPart])
+final case class Word(parts: List[WordPart])                  // Word.lit throws on a NUL and on half a surrogate pair
 
 enum ArgItem:
   case Single(word: Word)
@@ -494,10 +558,19 @@ enum Cond:
   case And(left: Cond, right: Cond)
   case Or(left: Cond, right: Cond)
 
+enum NumFallback:
+  case Abort(body: List[Stmt])                                // orElse: must terminate (Stage 3)
+  case Default(prelude: List[Stmt], value: Word)              // orDefault: a trusted number
+
+enum AssignRhs:
+  case WordRhs(word: Word, fallback: List[Stmt])
+  case ParseNumRhs(source: Word, trim: Boolean, onInvalid: NumFallback)
+
 enum Stmt:
   case Run(andOr: AndOr)
-  case Assign(name: String, scopeId: ScopeId, value: Word, fallback: List[Stmt], isLocalDecl: Boolean)
-  case Reassign(name: String, ownerScopeId: Option[ScopeId], value: Word, fallback: List[Stmt]) // None = EnvVar
+  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isLocalDecl: Boolean)
+  case Reassign(name: String, ownerScopeId: Option[ScopeId], value: AssignRhs) // None = EnvVar
+  case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean, isLocalDecl: Boolean) // name=$? (FR-2)
   case ArrayDecl(name: String, scopeId: ScopeId, elems: List[ArgItem], isLocalDecl: Boolean)
   case ArrayAppend(name: String, ownerScopeId: ScopeId, elems: List[ArgItem])
   case ArraySet(name: String, ownerScopeId: ScopeId, idx: Word, value: Word)
@@ -539,6 +612,7 @@ final class FnDef private[emitsh] (
     val caps: CapSpec[?],
     val scopeId: ScopeId,
     val fixedArity: Int,          // Fixed params before variadic "$@" (AR-2)
+    val hasNumParam: Boolean,     // Whether a fixed param is a Num, refused on library export (AR-2)
     build: () => (Set[String], Set[ScopeId], List[Stmt]),
 ):
   private lazy val built = build()
@@ -583,7 +657,8 @@ their target explicitly:
 // Standalone scripts
 val posixLauncher: Script[Posix2017, Capability] =
   Target.Posix2017.script:
-    val baseDir = define("baseDir", capture(cd(capture(dirname(scriptPath))) && pwd()) orElse exit(1))
+    val scriptDir = define("scriptDir", capture(dirname(scriptPath)) orElse exit(1))
+    val baseDir = define("baseDir", capture(cd(scriptDir) && pwd()) orElse exit(1))
     run(cmd("claude", str"--add-dir=${baseDir / "sub"}", allArgs))
 
 val withTemp: Script[Posix2017, Mktemp] =
@@ -611,8 +686,10 @@ val myLib: Library[Posix2017, Capability] =
   operation can never reach the `Builder` of an enclosing script.
 - `Target[T, C].library(exports: ShFn[T, C, ?, ?]*)` accepts only functions
   whose target and capability requirements are satisfied by `T` and `C` via
-  contravariance (`PR-4`, `PR-5`), so exporting a `Bash32` function from a
-  `Posix2017` library fails at compile time.
+  contravariance (`PR-4`, `PR-5`) and whose parameters contain no `Num`
+  (`AR-2`, `SR-10`, checked at compile time by `TypeMacro.checkLibraryExports`
+  and in Stage 3 via `FnDef.hasNumParam`). Exporting a `Bash32` function or a
+  function taking `Num` from a `Posix2017` library fails before execution.
 - `Script[T, C].withExtraFns(fns: ShFn[T, C, ?, ?]*): Script[T, C]` attaches
   extra `ShFn`s (enforcing `PR-4` and `PR-5` via contravariance); they are
   emitted when `deadCodeElimination = Some(false)` (`CR-5`).
@@ -649,12 +726,15 @@ val resolveDir = Target.Posix2017.shFn1[Path, Path]("resolve_dir"): inputPath =>
   run(cd(dir) && pwd())
 ```
 
-- `Target[T, C].shFn0`..`shFn3` and `shFnVarargs` bind typed `$1..$N` (and
-  `allArgs: Spread[Str]`) inside a lazy `FnDef` (supporting `lazy val`
-  recursion). Variadic functions with `N > 0` fixed parameters bind `$1..$N` to
+- `Target[T, C].shFn0`..`shFn3` and `shFnVarargs` validate `Out` with
+  `TypeMacro.checkClaimable[Out]` (refusing `Num`) and bind typed `$1..$N` (and
+  `allArgs: Spread[Str]`) inside a lazy `FnDef` (recording `hasNumParam` and
+  supporting `lazy val` recursion). Fixed `Num` parameters are allowed for
+  `emitsh` callers and refused on `Target.library` export (`AR-2`). Variadic functions with `N > 0` fixed parameters bind `$1..$N` to
   hygienic locals and emit `shift N` before the body so `allArgs` forwards only
   the variadic tail (`AR-2`).
-- `Target[T, C].externShFn0..N` and `externShFnVarargs` (`IR-2`) construct a
+- `Target[T, C].externShFn0..N` and `externShFnVarargs` (`IR-2`) validate `Out`
+  with `TypeMacro.checkClaimable[Out]` (refusing `Num`) and construct a
   distinct `ExternShFn[-ReqT, -ReqC, Args, +Out]` backed by
   `Ast.Pipeline.CallExternFn`. It ignores `Namespace` (keeping legacy names
   exact), cannot be passed to `Target.library`, and returns `SingleCmd[Out]`
@@ -673,11 +753,8 @@ their own repositories and use `emitsh.ext.*`:
 ```scala
 package emitsh.ext
 
-// An omitted A would be inferred as Nothing, which is also <: Silent and would break SR-6
-type Stated[A <: Str] = NotGiven[A =:= Nothing]
-
-def typedCmd[A <: Str](program: String, args: WordArg*)(using Stated[A]): Command[A]
-def typedCmd[A <: Str](program: Expr[Path], args: WordArg*)(using Stated[A]): Command[A]
+inline def typedCmd[A <: Str](program: String | Expr[Path], args: WordArg*): Command[A] =
+  checkedTypedCmd(TypeMacro.checkClaimable[A]("typedCmd"), program, args*)
 def silentCmd(program: String, args: WordArg*): Command[Silent]
 def silentCmd(program: Expr[Path], args: WordArg*): Command[Silent]
 
@@ -693,9 +770,12 @@ inline def declareCapability[C <: Capability](
 
 Direct `cmd(...)` calls remain an untyped escape hatch and do not enforce
 capability declarations; capability gating applies to typed wrappers (`NFR-5`).
-The stdout type of `typedCmd` is the author's unverified claim. A generic helper
-that forwards its own type parameter (`def tool[A <: Str](arg: String) =
-typedCmd[A]("tool", arg)`) also gives up the `Stated` check at its call sites.
+The stdout type of `typedCmd` is the author's unverified claim, except that
+`TypeMacro.checkClaimable[A]` rejects `Num`, a missing type (inferred as
+`Nothing`, which is also `<: Silent` and would break `SR-6`), and abstract type
+parameters, so a generic helper that forwards its own must be `inline`. One
+method takes both kinds of program, because an overloaded call with a refused
+type would report the overloads in place of the reason.
 
 ### 5.4 Explicit Opt-Outs (`IR-3`, `FR-30`)
 
@@ -718,11 +798,18 @@ typedCmd[A]("tool", arg)`) also gives up the `Stated` check at its call sites.
   without hidden trailing-record guards; authors handling unterminated final
   records write `loopWhile(succeeds(readLine(v)) || !isEmpty(v))` explicitly.
 
+- `Capture[A].unsafeInline: Expr[A]` opts out of `SR-7` to embed `$(...)` inside
+  a word, argument, or nested capture; the output stays quoted and
+  target-checked, but its exit status may be ignored by the shell.
+- `unsafeNonZero(n: Expr[Num]): Expr[NonZero]` opts out of the divisor rule of
+  `FR-3` after a check by the author. It writes nothing into the script.
+
 ### 5.5 Core Builtins & Remaining DSL Surface (`AR-7`, `FR-4`, `FR-10`–`FR-16`, `FR-28`)
 
 - **Core builtins (`AR-7`, `SR-10`):** `cd(p: Expr[Path]): Command[Silent]`
-  (emits `CDPATH= cd --`), `pwd(): Command[Path]` (emits `pwd -P`), `trueCmd`,
-  `falseCmd`, `commandCheck(name)`, `dirname(p): Command[Path]` and
+  (emits `CDPATH='' cd --`), `pwd(): Command[Path]` (emits `pwd -P`), `trueCmd`,
+  `falseCmd`, `commandCheck(name)` (refuses a path, where `command -v` in `dash`
+  and `busybox` finds any file or directory), `dirname(p): Command[Path]` and
   `basename(p): Command[Str]` (both emit `--`), and `printf` / `echo` (output
   helpers lower to `printf`, never shell `echo`).
 - **Portable temp directory (`FR-28`):** `mktempDir(prefix: String)(using
@@ -730,10 +817,17 @@ typedCmd[A]("tool", arg)`) also gives up the `Stated` check at its call sites.
   whitespace), emits `mktemp -d "${TMPDIR:-/tmp}/prefix.XXXXXX"`, and records
   `RegisterTempCleanup`.
 - **Parameter expansions (`FR-4`, `SR-7`):** Read-only methods on `ParamRef[+A]`
-  (`orDefault`, `orDefaultUnset`, `alt`, `orFail`, `stripPrefix`,
-  `stripLongestPrefix`, `stripSuffix`, `stripLongestSuffix`, `length`; the name
-  `orElse` stays exclusive to `Capture[A]` per `SR-7`) plus type-safe
-  `assignDefault` on invariant `Var[A]` and `EnvVar[A]`.
+  (`orDefault`, `orDefaultUnset`, `orFail` preserving `A`; `alt`, `stripPrefix`,
+  `stripLongestPrefix`, `stripSuffix`, `stripLongestSuffix` returning
+  `Expr[Str]`, so an empty text or leading zeros cannot pass for a `Num`;
+  `length` returning `Expr[Num]`; the name `orElse` stays exclusive to
+  `Capture[A]` and `NumCheck` per `SR-7`) plus type-safe `assignDefault` on
+  invariant `Var[A]` and `EnvVar[A]`.
+- **Exit status (`FR-2`):** `defineLastStatus("name"): Var[Num]` and
+  `saveLastStatus(v: Var[Num])` are statements, because every command overwrites
+  `$?` and an `Expr` is evaluated where it is used. `lastStatus` exists only to
+  abort with that advice. In the fallback of `parseNum`, `$?` is `0`: the
+  assignments before the check have replaced the status of a failed capture.
 - **Control flow, compound redirects & env (`FR-8`, `FR-10`–`FR-16`, `FR-20`):**
   `when(...).elif(...).otherwise(...)`, `loopWhile`, `loopUntil`, `forEach`,
   `matchOn(x)(caseOf(glob("-*"), lit("*")) { ... })` (raw tuples are forbidden
@@ -774,14 +868,20 @@ macro having run. No consumer can therefore use a value and forget the check.
 
 | Macro | Call Sites | Compile-Time Rule Enforced | Req ID |
 | :--- | :--- | :--- | :--- |
-| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `withEnv`, `defineRead*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). `envVar` checks only syntax so read-only shell vars remain readable, and `withEnv("IFS", ...)` stays legal. Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
+| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `defineRead*`, `defineLastStatus` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
+| `IdentMacro.checkEnvVarName` | `envVar` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`. Read-only shell variables stay readable. | `SR-4`, `SR-5` |
+| `IdentMacro.checkCommandEnvName` | `withEnv` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects only what `NAME=value cmd` cannot do in every shell of the targets: the six read-only names above, on which Bash fails, and `_`, `BASH_ARGC`, `BASH_ARGV`, `BASH_LINENO`, `BASH_SOURCE`, `FUNCNAME`, and `GROUPS`, whose value Bash does not pass to the command. `PWD`, `IFS`, `RANDOM`, and the like are legal, because the value is for the command and not for the script. | `SR-5`, `FR-6` |
 | `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`, and `coproc`, reserved since Bash 4.0), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), Bash declaration builtins (`local`, `declare`, `typeset`), and `source`, which `bash --posix` runs instead of a function. Rejects `emitsh` and `emitsh_*`, whose hygienic locals (`_${fnName}_${varName}`) would start with `_emitsh_`. | `SR-5` |
 | `IdentMacro.checkNamespace` | `Namespace(prefix)` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`, and rejects `_emitsh`, `emitsh`, and `emitsh_*`, which would put a function or its hygienic locals under `_emitsh_*`. | `SR-5`, `AR-5` |
 | `IdentMacro.checkCapId` | `declareCapability[C]` | Literal `id` matching `[a-z0-9][a-z0-9._-]*` (clean, greppable header token); rejects the ids of core capabilities (`mktemp`), pointing to `Caps`; rejects `C =:= Capability`, `C <:< Mktemp`, and any `C` that is not one concrete type (same rule as `checkCustomStr`), so external libraries cannot forge core capability types, directly or through a generic helper. | `PR-2`, `FR-29` |
 | `LiteralMacro.checkExitCode` | `exit(code: Int)`, `returnCode(code: Int)` | When `code` is a compile-time literal, enforces `0 <= code <= 255`. (Non-literal runtime `Int` values are stored in `Left(code)` and validated in Stage 3.) | `SR-9` |
+| `LiteralMacro.checkDivisor` | `/` and `%` | Accepts a static type `<:< Int \| Expr[NonZero]`. Rejects a compile-time literal `0`, and any other `Expr[Num]` with the advice to check it and write `unsafeNonZero(n)`. Non-literal host `Int` values are checked in Stage 3 (`DivisionByZero`). | `SR-9`, `FR-3` |
 | `LiteralMacro.checkHereDoc` | `hereDocLiteral(delim, body)`, `hereDocExpanded(delim, expr)` | Requires a literal `delim` matching `[A-Za-z_][A-Za-z0-9_]*`, and for literal bodies rejects standalone `delim` lines (split at newlines only, as the shell does). Non-literal bodies are checked in Stage 3. | `SR-9`, `FR-9` |
 | `LiteralMacro.checkAnsiC` | `ansiC(escaped)` | Validates literal `$'...'` escape sequences and rejects NUL escapes (`\0`, `\400`, `\x00`, `\c@`) that shell words cannot hold. Accepts only escapes that `bash 3.2.57` and `bash 5.2` read alike: rejects every `\u` and `\U` (Bash 4.2+, left as literal text by `bash 3.2.57`), `\c?`, `\c\`, and unknown escapes. | `FR-20` |
 | `TypeMacro.checkCustomStr[A](value)` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, singleton types (`x.type`, `this.type`, whose value may have further types), `Nothing`, and `Any`. Opaque types are judged by their definition, because their defining scope can convert between the two (`opaque type Fake <: Str = Num`); inside that scope an `opaque type Tag <: Str = Str` is `Str` and is rejected. | `SR-1`, `AR-6` |
+| `TypeMacro.checkClaimable[A]` | `typedCmd`, `shFn*` (`Out`), `externShFn*` (`Out`) | Requires one concrete type by the same rule as `checkCustomStr` (rejecting `Nothing`, abstract types, unions, intersections, and singletons, and judging opaque types by their definition) and refuses any type `<:< Num`. Allows `Str`, `Path`, `Silent`, and concrete user-defined `Str` subtypes. The token names `A`, so a proof for `Str` does not serve `Num`. | `SR-10`, `AR-2`, `AR-6`, `IR-2` |
+| `TypeMacro.checkReadable[A]` | `arg`, `envVar` | As `checkClaimable`, and refuses `Silent` too, which no value from outside can be. | `SR-4`, `SR-10`, `FR-2` |
+| `TypeMacro.checkLibraryExports` | `Target.library` | Inspects each argument's `ShFn` `Args` type and rejects any exported function that has a `Num` parameter, advising the author to accept `Str` and validate with `parseNum`. Stage 3 (`ExportedNumParam`) backs this up for splatted sequences. | `AR-2`, `SR-10` |
 
 ---
 
@@ -814,6 +914,10 @@ enum ErrorCode(val id: String):
   case SubshellTempDir         extends ErrorCode("ES016")
   case ReadInPipeline          extends ErrorCode("ES017")
   case InvalidRedirectFd       extends ErrorCode("ES018")
+  case DivisionByZero          extends ErrorCode("ES019")
+  case NonTerminatingFallback  extends ErrorCode("ES020")
+  case ExportedNumParam        extends ErrorCode("ES021")
+  case UncheckedNumRead        extends ErrorCode("ES022")
 
 enum AuditRule(val code: ErrorCode):
   case TempDirWithoutCleanup extends AuditRule(ErrorCode.TempDirWithoutCleanup)
@@ -834,7 +938,9 @@ object EmitSh:
 
 Internally, `EmitSh.compile` allocates one local `val errors = ListBuffer.empty[ScriptError]`
 and passes it through Stages 1, 2, and 3 **without short-circuiting** (`CR-1`,
-`CR-2`). Stage 4 (`render`) runs only if `errors.isEmpty`:
+`CR-2`). Stage 4 (`render`) runs only if `errors.isEmpty`. Lists of commands
+render in a loop; an expression nested so deeply that a stage overflows the stack
+throws an exception that says to split it with `define`:
 
 ```text
 CompilationUnit[T, C] + CompileConfig
@@ -876,7 +982,7 @@ CompilationUnit[T, C] + CompileConfig
    - Every `FnDef` with `targetId == Posix2017` (including POSIX library
      functions imported into a `Bash 3.2+` script) rewrites every
      `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
-     operand, `Assign`, `Reassign`, `ForIn`, `ReadInto`, `Background.pidVar`,
+     operand, `Assign`, `Reassign`, `SaveLastStatus`, `ForIn`, `ReadInto`, `Background.pidVar`,
      and `RegisterTempCleanup` whose `ownerScopeId` is in `fn.scopeIds` from `v`
      to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
@@ -885,8 +991,14 @@ CompilationUnit[T, C] + CompileConfig
      `isLocalDecl = true` on `Assign`, `ArrayDecl`, `ForIn`, and `Background`
      (when `pidVar` is `Some`); Stage 4 emits `local v` (or `local -a arr`) on
      its own line before each statement (never `local v=$(cmd)`, guaranteeing
-     `FR-22` / SC2155 safety). `ReadInto` carries no `isLocalDecl` because
+     `FR-22` / SC2155 safety). `SaveLastStatus` with `isDecl = true` also gets
+     `isLocalDecl = true`, and renders as `local v=$?` on one line, because a
+     `local v` before it would set `$?` to `0` (`FR-22`). `ReadInto` carries no `isLocalDecl` because
      `defineRead*` and `whileRead*` declare via a preceding `Assign`.
+   - `AssignRhs.ParseNumRhs` participates in both passes: POSIX.1-2017 functions
+     prefix the target variable and any owned `VarRef` inside `source` and
+     `onInvalid`, and Bash 3.2+ functions emit `local v` before the assignment of
+     `source`. DCE treats it as effectful and never drops it.
 2. **Trap Composition (`AR-8`, `FR-28`):**
    - `mktempDir(prefix)` always emits `mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX"`
      (`FR-28`, never bare `mktemp -d`, `-t`, `--suffix`, or non-trailing `X`
@@ -960,9 +1072,16 @@ Stage 3 walks the full linked & transformed AST and checks:
 5. **Recursive `POSIX.1-2017` functions with locals:** detects both direct
    self-recursion and strongly connected mutual recursion cycles where any
    POSIX function in the cycle declares `locals.nonEmpty` (`CR-3.5`).
-6. **Variable & post-hygiene collisions:** rejects duplicate or shadowed local
-   declarations of the same shell variable name within one script or function
-   (`DuplicateLocalVar`, `SR-2`), rejects `ExportVar` on a `Posix2017`
+6. **Variable & post-hygiene collisions:** a shell knows a variable by its name
+   alone, so two `Var`s of one name would let text into a `Var[Num]`
+   (`SR-10`). Rejects a second declaration of a name within one script or
+   function, in nested and sibling blocks too (`DuplicateLocalVar`, `SR-2`), and
+   by the same code a read of `envVar("X")` after the script has declared its own
+   `X`, in whatever block: it would give the script's value. Until then it reads
+   the environment, so `define("PATH", str"/opt/bin:${envVar[Str]("PATH")}")` is
+   accepted. A loop repeats its body, so there a declaration counts as before
+   every read in the loop. `EnvVar.:=` is a write to the same shell variable and is
+   refused for a declared name in either order. Also rejects `ExportVar` on a `Posix2017`
    function-local `ScopeId` (`HygieneCollision`), and verifies no top-level or
    foreign variable or function matches any synthesized `_${fnName}_${local}`
    or internal `_emitsh_*` symbol (`CR-3.6`).
@@ -978,12 +1097,15 @@ Stage 3 walks the full linked & transformed AST and checks:
    combined `local` + capture assignments exist (`CR-3.7`, `FR-22`).
 8. **Cross-scope `Var` / `ArrayVar` leakage (`SR-3`):** explicitly designated as
    a Stage 3 static verification check (`REQUIREMENTS.md` Section 3), run on
-   pre-DCE statements so dead assignments cannot hide leaks. Verifies every
-   `VarRef(_, Some(owner))`, `Reassign`, `ReadInto`, and `Array*` references a
-   `ScopeId` in its active lexical scope chain (blocking leaks across scripts
-   or unrelated `ShFn`s).
-9. **Non-literal host integer exit/return codes (`SR-9`):** rejects `Exit(Left(n))`
-   or `Return(Left(n))` outside `0..255`.
+   pre-DCE statements so dead assignments cannot hide leaks. Verifies that the
+   declaration behind every `VarRef(_, Some(owner))`, `Reassign`, `ReadInto`,
+   `SaveLastStatus`, and `Array*` comes earlier in the same block or in an
+   enclosing one (`CrossScopeVarLeak`). A block may not run, and a variable of
+   another script or unrelated `ShFn` is not there at all; in both cases the
+   shell would read the environment.
+9. **Non-literal host integers (`SR-9`, `FR-3`):** rejects `Exit(Left(n))` or
+   `Return(Left(n))` outside `0..255`, and a divisor `Lit("0")`
+   (`DivisionByZero`).
 10. **Configurable audits (`CR-4`):**
     - `TempDirWithoutCleanup` (fails by default if a raw `cmd("mktemp", ...)`
       appears without an `EXIT` trap or `RegisterTempCleanup`; suppressible via
@@ -996,6 +1118,37 @@ Stage 3 walks the full linked & transformed AST and checks:
     `whileRead*` with `< file` or `< <(...)` instead), and rejects
     `RegisterTempCleanup` reachable inside any subshell boundary
     (`SubshellTempDir`, Section 7.2).
+12. **Integer-parsing soundness & library boundaries (`SR-10`, `AR-2`):** while a
+    `ParseNumRhs` checks a text, the target variable already holds it.
+    - `NumFallback.Abort(body)` must terminate, or the text would be used as a
+      number (`NonTerminatingFallback`): it ends with `Exit`, `Return`, `Break`,
+      or `Continue`, or with an `If`/`Match` that has a complete fallback and
+      whose every arm terminates. An `Exit` or `Return` whose status divides by
+      a run-time number does not count, because plain Bash skips it when the
+      divisor is zero; neither may the value of `NumFallback.Default` divide by
+      one, for the same reason.
+    - On `Stmt.Reassign`, a `Break` or `Continue` must not leave a loop that is
+      nested inside the scope of the variable's `ownerScopeId`: the variable
+      outlives that loop, and would keep the text (`NonTerminatingFallback`).
+      On `Stmt.Assign` it may, because the variable ends with the loop body.
+    - Nothing in `onInvalid` may read the target variable (`UncheckedNumRead`),
+      as in `n := parseNum(x) orDefault n`: Bash would run the commands in the
+      text, or the variable would keep it. The name decides, so `envVar` of that
+      name counts as well. After another assignment in the same block, which must
+      not divide by a run-time number, the variable can be read again, as in
+      `orElse { n := 0; exit(n) }`. A `Stmt.Trap` action that reads a
+      variable which a `Reassign` parses into is refused by the same code,
+      because the trap can run between the assignment and the check.
+    - In `Library` mode, rejects any exported `FnDef` with `hasNumParam == true`
+      (`ExportedNumParam`).
+
+Checks 6, 8, 9, and 12 share one walk (`compiler/Statements.scala`) that follows the
+statements in the order in which the shell reaches them. Its `State` holds the
+visible declarations and the names whose value is unchecked, and what a nested block
+changes in it ends with the block; the names declared so far stay. A loop or a
+function adds one case to that walk. The nodes inside a word come from `ast.Tree`,
+which keeps its own worklist, so a list of many thousand commands cannot overflow
+the stack.
 
 ### 7.4 Stage 4 Deterministic Rendering & `CompileConfig` (`CR-5`, `CR-6`)
 
@@ -1034,12 +1187,19 @@ Key Stage 4 rendering invariants (`CR-6`):
   applies `<<EOF` escaping. Expanded heredocs (`<<EOF`) escape only `\`, `$`,
   and `` ` `` (never `"`, because `\"` remains two literal characters inside an
   unquoted POSIX heredoc). `VarRef` uses 1-character lookahead (`${v}_x` before
-  `[A-Za-z0-9_]`, else `$v`). `SpecialParam` renders `${n}` for `n >= 10` or
+  `[A-Za-z0-9_]`, else `$v`); a character outside ASCII also gets the braces,
+  because whether its bytes are letters depends on the locale of the shell. `SpecialParam` renders `${n}` for `n >= 10` or
   for `"0".."9"` before `[0-9]` (ShellCheck SC1037), and renders
-  single-character special symbols (`$#`, `$?`, `$$`, `$!`) bare (braces are
-  unnecessary because following characters cannot extend them).
+  single-character special symbols (`$#`, `$$`) bare, because
+  following characters cannot extend them. The one exception is `${$}` before a
+  literal `{`, `(`, or `[`: `bash 3.2.57` and `bash 5.2` read `$${` and `$$(`,
+  and `3.2.57` also `$$[`, as the start of an expansion.
 - **Assignment RHS Optimization:** Lone `VarRef`, `SpecialParam`, `Capture`, or
   `Arith` omits redundant outer quotes (`baseDir=$(...)`).
+- **Environment of Special Builtins (`FR-6`):** `NAME=value` before a POSIX special
+  builtin, `source`, or `local` renders `NAME=value command eval ...`, because
+  `dash`, `busybox`, or `bash --posix` would keep the value for the rest of the
+  script. `command` takes that effect away in all pinned shells.
 - **Zero-Arg `set -u` Safety:** `AllPositional` renders `${1+"$@"}` (`FR-2`);
   `AllArray(a)` renders `${a[@]+"${a[@]}"}` (`FR-18`).
 - **Bash `[[ ... ]]` Quoting & Grouping (`FR-19`):** Glob RHS keeps globs
@@ -1056,19 +1216,33 @@ Key Stage 4 rendering invariants (`CR-6`):
   preserve Scala grouping and forbid `! ! cmd` (`FR-7`, `FR-10`).
 - **Arithmetic, `case` Patterns & Trap Actions (`FR-3`, `FR-12`, `FR-15`):**
   Nested `ArithExpr.BinOp` nodes are parenthesized inside `$((...))` to
-  preserve host Scala precedence. `CasePattern.Glob` keeps `*`, `?`, and
+  preserve host Scala precedence. Every `ArithExpr.VarRef` is a local `Var[Num]`
+  and renders as a bare name (`$((n + 1))`, ShellCheck SC2004). `CasePattern.Glob` keeps `*`, `?`, and
   `[...]` active and single-quotes every other run (empty renders `''`);
   `CasePattern.Literal` single-quotes the entire value. `Stmt.Trap` actions
   render as one single-quoted string (`'` escaped as `'\''`) preserving
   newlines.
+- **Integer Parsing (`AssignRhs.ParseNumRhs`, `FR-3`, `SR-10`):** Emits
+  `v=<source>`, or `v=<source> || v=''` when `<source>` contains a
+  `WordPart.Capture`, so a failed command clears its partial output and reaches
+  the fallback under both `set -e` and `set +e`. With `trim = true`,
+  `v=${v#"${v%%[![:blank:]]*}"}` and `v=${v%"${v##*[![:blank:]]}"}` follow. Then
+  `case "${v#-}" in ''|*[!0123456789]*|0?*) ... ;; esac` runs the body of
+  `NumFallback.Abort`, or the prelude of `NumFallback.Default` and `v=<value>`.
+  One simple statement stays on the line of the pattern. The digits are listed,
+  because `[!0-9]` follows the collation of the locale: `bash 5.2` with glibc
+  takes the Arabic digit three for a digit in `en_US.UTF-8`.
 - **Heredoc Column-0 Flush:** Attached `HereDoc` bodies and closing delimiters
   flush starting at column 0 immediately after the line that carries their
   redirection: the simple command line, or the closing keyword (`fi`, `done`,
   `esac`, `}`, `)`) for compound commands (`If`, `While`, `Until`, `ForIn`,
   `Match`, `Group`, `Subshell`). Inside `$(...)`, the closing delimiter sits on
   its own line followed by the closing `)` on the next line (`FR-5`, `FR-9`).
-- **Core Builtin Defaults (`SR-10`, `AR-7`):** `cd` renders `CDPATH= cd --`,
-  `dirname` and `basename` render with `--`, and output helpers lower to `printf`.
+- **Core Builtin Defaults (`SR-10`, `AR-7`):** `cd` renders `CDPATH='' cd --`
+  (ShellCheck SC1007 takes `CDPATH= cd` for a mistyped assignment) and a literal
+  `-` as `./-`, because `cd -- -` goes to `OLDPWD`. `dirname` and `basename`
+  render with `--`, and output helpers lower to `printf`, with `--` only before a
+  format that starts with `-`.
 - **Raw Opt-Out Rendering, Markers & Clean Eject (`IR-3`, `NFR-6`):**
   `WordPart.RawExpr` renders unquoted and unescaped exactly as written (closing
   and reopening adjacent `"..."` segments inside multi-part words); quoting and
@@ -1105,16 +1279,24 @@ Key Stage 4 rendering invariants (`CR-6`):
   - `assertFailsWith(unit, expectedCodes: ErrorCode*)` and hint-substring
     assertions (verifies error accumulation and actionable hints)
   - `assertSnapshot(unit, expectedShell, config)` (deterministic output snapshots)
-  - `assertDeterministic(unit, config)` (compiles twice and checks byte equality)
+  - `assertDeterministic(unit, config)` (builds the by-name `unit` and compiles it
+    twice, and checks byte equality)
 - **`ShRunner` (`VR-3`):**
   - `runScript(script, shell, args, env, stdin, stubs): ExecResult`
+  - `runFile(file, shell, cwd, args, env, stdin, stubs): ExecResult` runs a script
+    file by the path its caller writes, which the script sees as `$0`.
+  - `writeProgram(file, text)` writes an executable file while no process of the
+    test run starts, because Linux refuses to run a file that a process just
+    started by another thread still holds open for writing.
   - `runFn(fn, target, shell, args, env, stdin, stubs): ExecResult` compiles the
     `ShFn` and its hoisted dependencies through all four pipeline stages
     (including hygiene and verification) into a minimal harness script, prepends
     a temporary directory of executable stub scripts to `PATH` (recording argv),
     and returns `ExecResult(exitCode, stdout, stderr, stubInvocations)`.
-  - Documents and warns when stubbing BusyBox built-in applet names under
-    `busybox ash` (where applets bypass `PATH`).
+  - Refuses a stub for a command that the shell runs without looking at `PATH`,
+    because the test would run the real one in silence. `command -v` tells: it
+    prints no path for a builtin, nor for an applet in the builds of BusyBox
+    whose applets bypass `PATH`.
 - **`DiffRunner` (`IR-4`):**
   - Executes a legacy `.sh` file and an `emitsh`-compiled script in parallel
     isolated temp directories under identical args, env vars, stdin, and stubs,
@@ -1180,7 +1362,9 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
   `SubshellTempDir`), `readLine` inside pipelines (refused, `ReadInPipeline`),
   `RegisterTempCleanup` and raw traps in Library Mode (refused, `CR-5`/`AR-8`),
   exporting `POSIX.1-2017` function locals (refused, `HygieneCollision`), and
-  unchecked static guarantees (`AR-2`/`AR-6`/`IR-2` declared stdout types, raw
+  unchecked static guarantees (`AR-2`/`AR-6`/`IR-2` declared stdout types,
+  `unsafeInline`, `unsafeNonZero`, integer overflow, delayed evaluation of
+  `Expr`, out-of-bounds `ArrayVar[Num]` reads under `set +u`, raw
   `cmd(...)` bypassing capability gates, dynamic `Expr[Path]` programs skipped
   by `emitCommandGuard`, sourced files, `unsafeRawSh`/`unsafeRawExpr`, `set -e`
   conditional/subshell quirks, BusyBox applet shadowing).
@@ -1201,8 +1385,8 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
 | **`PR-1`–`PR-5`** (No default, headers, lattice, 1-way libs, caps) | `emitsh.target.*`, `Builder[+T, +C]`, `CapSpec`, Stage 4 | `scalac` subtyping + Stage 3 defense-in-depth + `VR-4` CI |
 | **`PR-6`** (No hidden runtime shims) | Compiler design & `docs/refusals.md` | `scalac` refusal + Stage 3 loop/multi-call POSIX `mktempDir` check (`RepeatedPosixTempDir`) |
 | **`SR-1`–`SR-4`, `SR-6`–`SR-8`, `SR-11`** (Types, variance, spreads) | `emitsh.types.*`, `SingleCmd`, `Pipeline`, `AndOr`, Stage 3 scope/local checks | `scalac` types + Stage 3 (`DuplicateLocalVar`, `CrossScopeVarLeak`) |
-| **`SR-5`, `SR-9`, `AR-6`** (Identifiers, literals, `typedLit`) | `emitsh.macros.*` (`opaque` tokens) + Stage 3 (`InvalidExitCode`, `HeredocCollision`) | `scalac` leaf validator macros + Stage 3 |
-| **`SR-10`, `FR-1`–`FR-16`, `FR-30`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + Stage 3 (`ReadInPipeline`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
+| **`SR-5`, `SR-9`, `AR-6`** (Identifiers, literals, `typedLit`) | `emitsh.macros.*` (`opaque` tokens) + Stage 3 (`InvalidExitCode`, `DivisionByZero`, `HeredocCollision`) | `scalac` leaf validator macros + Stage 3 |
+| **`SR-10`, `FR-1`–`FR-16`, `FR-30`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + `parseNum` + Stage 3 (`ReadInPipeline`, `NonTerminatingFallback`, `UncheckedNumRead`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
 | **`FR-17`–`FR-22`** (Tier 1 Bash 3.2+) | `emitsh.bash32.*`, Stage 2 split-`local`, Stage 4 `Render` | `scalac` (`Builder[Bash32, Capability]`) + Stage 3 (`TargetBoundaryViolation`) + `VR-4` (`bash 3.2.57`) |
 | **`FR-23`–`FR-27`** (Tier 2 Bash 4.4+, staged v1.1) | Section 9 evolution path (`Target.Bash44` + AST enum cases) | Staged for v1.1 (`bash:4.4` CI leg) |
 | **`FR-28`–`FR-29`, `AR-8`** (`mktemp`, capabilities, traps) | `Caps.mktemp`, `CapEntry`, `RegisterTempCleanup`, Stage 2/4 | `scalac` (`Mktemp` cap) + Stage 2/3 + `VR-6` (`$TMPDIR`) |

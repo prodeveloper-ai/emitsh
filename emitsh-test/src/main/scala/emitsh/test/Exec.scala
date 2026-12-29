@@ -2,16 +2,27 @@ package emitsh.test
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Comparator
 import java.util.concurrent.TimeUnit
 import scala.util.Using
 
-/** What a run of a program gave back. */
-final case class ExecResult(exitCode: Int, stdout: String, stderr: String)
+/** What a run of a program gave back, and the calls of its stubs in the order they started. */
+final case class ExecResult(exitCode: Int, stdout: String, stderr: String, stubInvocations: List[StubInvocation] = Nil)
+
+/** One call of a stub of [[ShRunner]]. */
+final case class StubInvocation(program: String, args: List[String])
 
 private[test] object Exec:
   /** A script that waits for input or loops must fail its test, not block the suite. */
   val TimeLimitSeconds = 60L
+
+  /** Linux refuses to run a file that any process has open for writing ("Text file busy"), and a process that starts
+    * while another thread writes a file holds that file open for a moment. So no process starts during such a write.
+    */
+  def writeProgram(file: Path, text: String): Path =
+    synchronized(Files.write(file, text.getBytes(UTF_8)))
+    Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"))
 
   def run(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
     TempDir("emitsh-io") { io =>
@@ -23,7 +34,7 @@ private[test] object Exec:
         .redirectOutput(out.toFile)
         .redirectError(err.toFile)
       env.foreach((name, value) => builder.environment().put(name, value))
-      val process = builder.start()
+      val process = synchronized(builder.start())
       if !process.waitFor(TimeLimitSeconds, TimeUnit.SECONDS) then
         process.destroyForcibly().waitFor()
         throw AssertionError(s"no end after $TimeLimitSeconds s: ${command.mkString(" ")}")

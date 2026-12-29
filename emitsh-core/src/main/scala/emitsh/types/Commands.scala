@@ -3,9 +3,10 @@ package emitsh.types
 import scala.annotation.{implicitNotFound, targetName}
 import emitsh.ast as Ast
 import emitsh.ast.{Fd, Redirect}
+import emitsh.macros.{Checked, IdentMacro}
 
 /** Commands joined with `&&` and `||`. `A` is the type of what they print on standard output. */
-sealed trait AndOr[+A <: Str]:
+sealed trait AndOr[+A <: Str] extends NoText:
   private[emitsh] def ast: Ast.AndOr
 
   /** Never compiles: it only explains what is wrong with `ls | grep && pwd` and `pwd && ls | grep`. */
@@ -136,7 +137,73 @@ private[emitsh] final class RedirectableCmd[+A <: Str](
 /** A program and its arguments. */
 final class Command[+A <: Str] private[emitsh] (
     private[emitsh] val node: Ast.Pipeline.Cmd
-) extends SingleCmd[A]
+) extends SingleCmd[A]:
+  /** Sets a variable of the environment for this command alone: `NAME=value command`.
+    *
+    * A value cannot depend on a variable that was set before it on the same command, and a value that holds a
+    * capture must come first: give it to a variable with `define`, and use that.
+    */
+  inline def withEnv(inline name: String, value: Arg): Command[A] =
+    checkedWithEnv(IdentMacro.checkCommandEnvName(name), value)
+
+  /** What [[withEnv]] expands to in the caller's code; only its check can make `name`. */
+  def checkedWithEnv(name: Checked[IdentMacro.CommandEnvName, String], value: Arg): Command[A] =
+    val word = wordOf(value)
+    CommandEnv.check(node, name.proven, word)
+    new Command(node.copy(env = node.env :+ (name.proven -> word)))
+
+private[emitsh] object Command:
+  def of[A <: Str](program: Ast.Word, args: Seq[WordArg]): Command[A] =
+    program.parts.headOption match
+      case Some(Ast.WordPart.Lit(name)) if name.startsWith("%") =>
+        throw IllegalArgumentException(
+          s"\"$name\" cannot be the name of a command: Bash takes a name that starts with % for a job to bring to the " +
+            "foreground, in quotes as well. Call the program by a path, such as ./%name."
+        )
+      case _ => new Command(Ast.Pipeline.Cmd(Nil, program, args.map(argItem).toList, Nil))
+
+/** What `NAME=value command` cannot say. */
+private object CommandEnv:
+  import Ast.{ArithExpr, WordPart}
+
+  def check(command: Ast.Pipeline.Cmd, name: String, value: Ast.Word): Unit =
+    if command.program == Ast.Word.lit("builtin") then
+      throw IllegalArgumentException(
+        s"\"$name\" cannot be set for `builtin`: in bash --posix, the sh of macOS, the script would keep the value. Call " +
+          "the command without `builtin`."
+      )
+    if command.env.nonEmpty then
+      val earlier = command.env.map(_._1).toSet
+      value.parts.foreach(part(_, name, earlier))
+
+  private def part(p: WordPart, name: String, earlier: Set[String]): Unit = p match
+    case WordPart.VarRef(read, _)                     => variable(read, name, earlier)
+    case WordPart.Capture(_)                          => capture(name, earlier)
+    case WordPart.Arith(expr)                         => arithmetic(expr, name, earlier)
+    case WordPart.Lit(_) | WordPart.SpecialParam(_) => ()
+
+  private def arithmetic(expr: ArithExpr, name: String, earlier: Set[String]): Unit = expr match
+    case ArithExpr.VarRef(read, _)                      => variable(read, name, earlier)
+    case ArithExpr.BinOp(left, _, right)                =>
+      arithmetic(left, name, earlier)
+      arithmetic(right, name, earlier)
+    case ArithExpr.Lit(_) | ArithExpr.SpecialParam(_) => ()
+
+  private def variable(read: String, name: String, earlier: Set[String]): Unit =
+    if earlier(read) then
+      refuse(
+        s"the value of \"$name\" reads \"$read\", which this command sets before it: some shells read the new value of $read, " +
+          "and others the old one."
+      )
+
+  private def capture(name: String, earlier: Set[String]): Unit =
+    refuse(
+      s"the value of \"$name\" holds a capture, and this command sets ${earlier.toList.sorted.mkString(", ")} before it: " +
+        "the captured commands would run with that as well."
+    )
+
+  private def refuse(why: String): Nothing =
+    throw IllegalArgumentException(s"$why Give the value to a variable with define first, and set that.")
 
 extension (left: AndOr[Silent])
   /** A silent command adds nothing to what `right` prints, so the type of `right` is kept (SR-6). */

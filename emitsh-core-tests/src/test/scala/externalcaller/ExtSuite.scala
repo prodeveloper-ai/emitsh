@@ -66,9 +66,9 @@ class ExtSuite extends AnyFunSuite, CompileChecks:
 
   test("AR-6: typedCmd wants the type of the output, and does not take a missing one for a silent command"):
     accepts("""val c: Command[GitSha] = ext.typedCmd[GitSha]("git", "rev-parse", "HEAD")""")
-    refuses("""ext.typedCmd("git", "rev-parse", "HEAD")""")("typedCmd needs the type of what the program prints")
-    refuses("""ext.typedCmd(file)""")("typedCmd needs the type of what the program prints")
-    refuses("""val c: AndOr[Path] = ext.typedCmd("ls") && ext.typedCmd[Path]("pwd")""")("typedCmd needs the type")
+    refuses("""ext.typedCmd("git", "rev-parse", "HEAD")""")("the type is missing, or it is Nothing", "typedCmd[Str](...) for any text")
+    refuses("""ext.typedCmd(file)""")("the type is missing, or it is Nothing", "typedCmd[Str](...) for any text")
+    refuses("""val c: AndOr[Path] = ext.typedCmd("ls") && ext.typedCmd[Path]("pwd")""")("typedCmd[Nothing] is refused: the type is missing")
 
   test("FR-29: a library declares a capability of its own"):
     val timeout = ext.declareCapability[Timeout]("timeout", startupCheck = Some(ext.silentCmd("timeout", "--version").discardAll))

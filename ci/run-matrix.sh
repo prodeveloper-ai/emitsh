@@ -3,7 +3,7 @@
 # version, and removes the containers.
 #
 #   ci/run-matrix.sh                         every suite, on Scala 3.3 LTS and on the current Scala 3
-#   ci/run-matrix.sh "emitshCoreTests/testFull"   any sbt commands instead
+#   ci/run-matrix.sh "benchmarkLauncher/testFull"   any sbt commands instead, here Benchmark 1 alone
 #
 # Needs podman or docker (EMITSH_ENGINE chooses), sbt and a JDK. The containers have no network, and
 # of this machine they see only a temporary work folder.
@@ -35,6 +35,8 @@ done
 export EMITSH_MATRIX="$root/ci/shells.tsv" EMITSH_ENGINE="$engine" EMITSH_WORK="$work"
 export EMITSH_SHELLCHECK_IMAGE="$shellcheck_image"
 cd "$root"
-[ "$#" -gt 0 ] || set -- '+emitshCoreTests/testFull'
+# The core tests are compiled afresh: many of them are snippets that the compiler checks while it compiles the test, and sbt
+# keeps their old results when only the inside of a macro has changed.
+[ "$#" -gt 0 ] || set -- '+emitshCoreTests/clean' '+testFull'
 # --server: sbt's client would hand the work to a server that was started without these variables
 sbt --server "$@" </dev/null

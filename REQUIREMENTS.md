@@ -83,16 +83,16 @@ All requirements below **must fail before execution - at host compile time
 
 | ID | Requirement | Acceptance Criteria |
 | :--- | :--- | :--- |
-| **SR-1** | **Extensible Phantom Type Hierarchy** | Core defines an **open** root string type (`Str`) with built-in subtypes `Num <: Str`, `Path <: Str`, and `Silent <: Str`. External libraries can define domain subtypes (e.g., `GitSha <: Str`, `NetIface <: Str`) without modifying core. |
+| **SR-1** | **Extensible Phantom Type Hierarchy** | Core defines an **open** root string type (`Str`) with built-in subtypes `Num <: Str`, `NonZero <: Num`, `Path <: Str`, and `Silent <: Str`. External libraries can define domain subtypes (e.g., `GitSha <: Str`, `NetIface <: Str`) without modifying core. |
 | **SR-2** | **Sound Expression & Variable Variance** | Read-only expressions are covariant (`Expr[+A]`), allowing `Path`/`Num` wherever `Str` is accepted. Mutable variable handles (`Var[A]`) are **invariant** in `A` while remaining readable as `Expr[A]`, preventing unsafe upcast-and-overwrite bugs. |
 | **SR-3** | **No Uninitialized Local Variables** | Local variables cannot be constructed outside a script/function body without initialization. Defining a local binds its handle and emits initialization together; reassignment requires an existing handle of matching type `A`. Constructor access and forward references fail at host compile time (`scalac`); cross-script and cross-function `Var`/`ArrayVar` handle leakage is explicitly designated as a Stage 3 static verification pass check. |
-| **SR-4** | **Explicit External Environment Reads** | Reading an external environment variable requires an explicit typed declaration (`envVar[A]("HOME")`), making external runtime inputs visible and auditable. |
+| **SR-4** | **Explicit External Environment Reads** | Reading an external environment variable requires an explicit typed declaration (`envVar[A]("HOME")`), making external runtime inputs visible and auditable. `envVar[A]` rejects `Num` at compile time, because external text must be validated with `parseNum` before it enters numeric contexts (`SR-10`), and rejects `Silent`, which only a command can be. |
 | **SR-5** | **Compile-Time Identifier & Reserved-Word Validation** | Variable, shell-function, and `Namespace` names must be compile-time string literals matching `[A-Za-z_][A-Za-z0-9_]*`. Variable names reject read-only shell variables of the declared target (e.g., `PPID`, `UID`, `EUID`, `BASH_VERSINFO` on Bash), and shell-function names reject target reserved words and POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`). |
 | **SR-6** | **Type-Preserving `Silent` Chaining** | Chaining `AndOr[Silent] && AndOr[B]` preserves stdout type `AndOr[B]`. Chaining a non-`Silent` left operand with `&&` or `||` widens stdout type to `AndOr[Str]`. |
-| **SR-7** | **Fallible Capture Restriction** | Command substitution returns a specialized `Capture[A] <: Expr[A]`. Fallback attachment (`orElse`) is valid only on `Capture[A]` and fails to compile on non-fallible expressions (`Lit`, `Var`, `Concat`). |
+| **SR-7** | **Fallible Operation Restriction** | Command substitution returns a specialized `Capture[A]`, and integer parsing (`FR-3`) returns a `NumCheck`; neither is a subtype of `Expr[A]`. A `Capture[A]` compiles only as the whole right-hand side of `define` or `:=`, or as the whole source of `parseNum`, where the shell checks its exit status; a word, an argument, or another capture takes it only through the explicit opt-out `Capture[A].unsafeInline: Expr[A]`. Fallback attachment (`orElse`, plus `orDefault` on `NumCheck`) is valid only on these two and fails to compile on non-fallible expressions (`Lit`, `Var`, `Concat`). A `NumCheck` compiles only with its fallback attached, as the whole right-hand side of `define` or `:=`. |
 | **SR-8** | **Typed Condition Operators** | File tests (`isDir`, `isFile`, `exists`, etc.) require `Expr[Path]`. Numeric comparisons require `Expr[Num]` and emit `-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge`. String comparisons emit `=`/`!=`/`-z`/`-n`. |
-| **SR-9** | **Compile-Time Literal Guardrails** | Compile-time literal checks reject exit/return codes outside `0..255` and literal heredoc bodies containing their closing delimiter on a standalone line; non-literal host integer exit/return codes are checked against `0..255` at script generation time. |
-| **SR-10** | **Safe Quoting & Injection Defense by Construction** | Standard authoring never requires hand-written shell quotes or escapes. All literals, variables, paths, arrays, and captures are structurally protected against word splitting, globbing, and command injection, and option terminators (`--`) are used by default in built-in file/navigation primitives. |
+| **SR-9** | **Compile-Time Literal Guardrails** | Compile-time literal checks reject exit/return codes outside `0..255`, literal `0` divisors in `/` and `%`, and literal heredoc bodies containing their closing delimiter on a standalone line; non-literal host integer exit/return codes (against `0..255`) and divisors (against `0`) are checked at script generation time. |
+| **SR-10** | **Safe Quoting & Injection Defense by Construction** | Standard authoring never requires hand-written shell quotes or escapes. All literals, variables, paths, arrays, captures, arithmetic expressions, and array subscripts are structurally protected against word splitting, globbing, and command injection: untrusted external text cannot be claimed as `Num` and must pass runtime `parseNum` validation before it reaches `$((...))` or a Bash array subscript, and option terminators (`--`) are used by default in built-in file/navigation primitives. |
 | **SR-11** | **Distinct Single-Word vs. Multi-Word Spread Types** | Multi-word expansions (`"$@"` in `FR-2`, `"${arr[@]}"` in `FR-18`, and map spreads in `FR-23`) have a distinct spread type that is not a subtype of single-word `Expr[A]`. Spreads compile only in multi-word slots (command/function argument lists and `for` item lists) and fail at compile time in single-word slots (`define`, `:=`, `[ ... ]`, `case`, `str"..."`). |
 
 ---
@@ -107,24 +107,40 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   concatenation; path joining (`dir / "sub"`); and ergonomic interpolation
   producing composed `Expr[Str]` without manual `+` chains.
 - **FR-2 (Special & Positional Parameters):** Typed access to `$0`
-  (`Expr[Path]`), positional arguments `$1..$N`, argument count (`$#` as
-  `Expr[Num]`), last exit status (`$?` as `Expr[Num]`), current PID (`$$` as
-  `Expr[Num]`), safe access to last background PID (`$!` modeled explicitly
-  for the unset/no-job case or returned by background launch in `FR-14`), and
+  (`Expr[Path]`), positional arguments `$1..$N` (rejecting `Num` at compile time,
+  so external arguments are validated with `parseNum`, and `Silent`), argument
+  count (`$#` as trusted `Expr[Num]`), current PID (`$$` as trusted `Expr[Num]`),
+  immediate binding of the last exit status (`$?` saved into a `Var[Num]` by the
+  statements `defineLastStatus` / `saveLastStatus`, never exposed as a movable
+  `Expr[Num]`, because every command overwrites it), safe access to last
+  background PID (`$!` returned by background launch in `FR-14`), and
   word-preserving multi-word forwarding of all positional arguments (`SR-11`),
   rendered `set -u`-safely (e.g., `${1+"$@"}`) as a defensive POSIX idiom so
   zero-argument forwarding succeeds across legacy `/bin/sh` implementations and
   `bash 3.2.57` (unlike `FR-18` empty arrays, bare `"$@"` already succeeds under
   `set -u` on GNU `bash 3.2.57`).
-- **FR-3 (POSIX Arithmetic):** Integer arithmetic (`+`, `-`, `*`, `/`, `%`)
-  over `Expr[Num]` rendered inside `$((...))` with grouping preserving host
-  precedence.
+- **FR-3 (POSIX Arithmetic & Integer Parsing):** Integer arithmetic (`+`, `-`,
+  `*`, `/`, `%`) over trusted `Expr[Num]` rendered inside `$((...))` with
+  grouping preserving host precedence. `/` and `%` require a divisor that is a
+  host integer other than `0` or an `Expr[NonZero]`, which only the explicit
+  opt-out `unsafeNonZero(expr)` makes from a run-time number, because
+  non-POSIX Bash (`Bash 3.2+` / `Bash 4.4+`) reports a division by zero and then
+  goes on with the old value, also under `set -e`. Text becomes a number only
+  through explicit runtime integer parsing (`parseNum(value, trim = false)`),
+  which accepts canonical base-10 integers (optional single `-`, then `0` or
+  `[1-9][0-9]*` in ASCII digits, rejecting leading zeros such as `010` and `08`
+  to prevent octal misinterpretation), optionally trims leading and trailing
+  POSIX blanks (`trim = true`), and requires an author failure handler (`orElse`
+  with terminating control flow, or `orDefault` substituting a trusted `Num`)
+  that holds with or without `set -e`.
 - **FR-4 (POSIX Parameter Expansions):** `${v:-word}`, `${v-word}`,
   `${v:+word}`, `${v:?msg}`, type-safe `${v:=word}`, prefix/suffix stripping
   (`${v#pat}`, `${v##pat}`, `${v%pat}`, `${v%%pat}`), and string length
   (`${#v}` returning `Expr[Num]`).
-- **FR-5 (Command Substitution):** `capture(andOr)` rendering as `$(...)` with
-  full mutual recursion for arbitrarily nested captures.
+- **FR-5 (Command Substitution):** `capture(andOr)` rendering as `$(...)`,
+  restricted by default to the whole right-hand side of an assignment (`SR-7`),
+  with full mutual recursion for nested or inline captures via explicit
+  `unsafeInline`.
 - **FR-6 (Commands & Per-Command Environment):** Invoking programs with typed
   arguments, optional per-command environment overrides (`CDPATH= cd ...`), and
   multi-word `"$@"` forwarding.
@@ -198,7 +214,10 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
 - **FR-22 (Safe Split `local` Semantics):** When emitting `local` in Bash
   functions, **never** combine `local` declaration with a command substitution
   (`local x=$(cmd)` masks non-zero exit status under `set -e` / SC2155). Always
-  emit `local x` on its own statement followed by `x=$(cmd)`.
+  emit `local x` on its own statement followed by `x=$(cmd)`. The sole
+  non-split exception is `defineLastStatus`, which emits `local x=$?` on one
+  line, because a separate `local x` resets `$?` to `0` and `$?` is not a
+  command substitution.
 
 ### 4.3 Tier 2 - `Bash 4.4+` (`#!/usr/bin/env bash`) *(Staged / Opt-In)*
 
@@ -240,9 +259,13 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
 - **AR-2 (First-Class Target-Tagged Shell Functions - `ShFn`):** Reusable
   shell functions declare their explicit portability target (`T`), typed
   parameters (`0..N` plus variadic `"$@"` per `SR-11`), and an author-declared
-  stdout type (`Out <: Str`, documented as unchecked against the body in
-  `NFR-5`). Calling a `ShFn` produces a `Pipeline[Out]` usable in `run`, `|`,
-  `&&`, and `capture`, subject to one-way target compatibility (`PR-4`).
+  stdout type (`Out <: Str`, rejecting `Num` at compile time and documented as
+  unchecked against the body in `NFR-5`). Calling a `ShFn` produces a
+  `Pipeline[Out]` usable in `run`, `|`, `&&`, and `capture`, subject to one-way
+  target compatibility (`PR-4`). `ShFn`s taking `Num` parameters are allowed
+  within `emitsh` code (where every call site is type-checked) and refused as
+  exports of a Sourceable Library (`CR-5`, `IR-1`), where external shell callers
+  are unchecked.
 - **AR-3 (Automatic Transitive Hoisting & Ordering):** Emission roots are
   `main` in Standalone Mode (plus any `ShFn`s explicitly attached to the
   `Script` when dead-code elimination is disabled per `CR-5`) and the unit's
@@ -264,8 +287,10 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
 - **AR-6 (Safe Public Extension Factories):** Core exposes safe public
   constructors (`typedCmd`, `silentCmd`, `typedLit`, etc.) so external CLI
   wrapper libraries build strongly typed APIs without touching mutable or
-  unsafe compiler internals. `typedLit` accepts only open user-defined `Str`
-  subtypes so callers cannot forge unchecked `Num` or `Silent` literals.
+  unsafe compiler internals. `typedCmd` rejects `Num` (and abstract or missing
+  types) at compile time so external stdout cannot forge an unchecked `Num`;
+  `typedLit` accepts only open user-defined `Str` subtypes so callers cannot
+  forge unchecked `Num`, `Path`, or `Silent` literals.
 - **AR-7 (Strict Core Language Boundary):** Core owns only shell language
   semantics, essential target builtins (`cd`, `pwd`, `true`, `false`,
   `command`, `test`/`[`, `read`), POSIX-standardized utilities (`printf`,
@@ -320,6 +345,12 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
      local `bar`).
   7. Any emission-time target boundary or split-`local` invariant violation
      (defense in depth behind `PR-3` / `FR-22`).
+  8. Unsound `parseNum` fallbacks: an `orElse` block that does not terminate,
+     one that on reassignment (`:=`) breaks or continues past the target
+     variable's declaring scope, an `orDefault` value that Bash could skip, and
+     any read of the target variable while it holds the unvalidated text; and
+     `Library` exports of any `ShFn` with a `Num` parameter (defense in depth
+     behind `AR-2` / `SR-10`).
 - **CR-4 (Configurable Static Audits & Explicit Suppressions):** Safety and
   resource-leak audits (such as direct `mktemp` usage without an `EXIT` trap)
   fail compilation by default and can be explicitly disabled or suppressed per
@@ -371,8 +402,9 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
   existing shell file (`. "$path"`) and declaring manual typed external
   function stubs (`externShFn...`) backed by sourced legacy scripts without
   hoisting definitions for them; automatic parsing of legacy shell is out of
-  scope. Stub types are unverified author claims, and sourcing may run code or
-  alter shell state (documented in `NFR-5`).
+  scope. Stub stdout types reject `Num` at compile time; all other stub types
+  are unverified author claims, and sourcing may run code or alter shell state
+  (documented in `NFR-5`).
 - **IR-3 (Explicit, Visible Opt-Out into Raw Target Semantics):** Provide a
   clearly named, greppable opt-out primitive (e.g., `unsafeRawSh(...)`)
   allowing authors to emit raw statements or expressions in the declared
@@ -436,8 +468,11 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
 - **VR-6 (Adversarial Input Suite):** Execution tests cover paths/values with
   spaces, single and double quotes, literal `$()` / backticks, `*` globs,
   leading dashes (`-rf`), poisoned `CDPATH`, zero-argument `"$@"` and empty
-  arrays under `set -u`, custom/restricted `$TMPDIR`
-  (verifying `FR-28`), and NUL-delimited streams on Bash tiers.
+  arrays under `set -u`, custom/restricted `$TMPDIR` (verifying `FR-28`),
+  NUL-delimited streams on Bash tiers, and integer-parsing attacks and edge
+  cases (`n[$(...)]`, `""`, unset, `-`, `-5`, `--5`, `+5`, `0`, `010`, `08`,
+  `"1 2"`, `"1\n2"`, digits of other scripts in a UTF-8 locale, and
+  space-padded `wc -l` output) under both `set -eu` and `set +e`.
 - **VR-7 (Host-Domain Verification Helpers in `emitsh-test`):** Alongside
   `VR-3` shell execution, `emitsh-test` exposes fast Scala-domain helpers
   allowing downstream authors to assert clean `CR-1` compilation, match
@@ -468,11 +503,14 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
 - **NFR-5 (Candor, Refusal Registry & Human-Responsible Maintenance):**
   Maintain an explicit registry of deliberate refusals and omissions with
   rationales, plain statements of where static guarantees stop and what stays
-  the author's responsibility (including unchecked author-declared stdout types
-  in `AR-2`/`AR-6`/`IR-2`, sourced legacy files, `IR-3` raw opt-outs, `set -e`
-  conditional/subshell rules, and BusyBox applet shadowing), clear scope
-  boundaries, and progressive onboarding docs usable by
-  humans and coding agents, and human-accountable review standards.
+  the author's responsibility (including unchecked author-declared non-`Num`
+  stdout types in `AR-2`/`AR-6`/`IR-2`, `unsafeInline` captures,
+  `unsafeNonZero` divisors, 64-bit integer overflow in shell arithmetic,
+  delayed evaluation of `Expr` values across mutations, out-of-bounds
+  `ArrayVar[Num]` reads under `set +u`, sourced legacy files, `IR-3` raw
+  opt-outs, `set -e` conditional/subshell rules, and BusyBox applet shadowing),
+  clear scope boundaries, and progressive onboarding docs usable by humans and
+  coding agents, and human-accountable review standards.
 - **NFR-6 (Clean Eject & Post-Processing Freedom):** Generated scripts and
   libraries contain no tool checksums, edit restrictions, or fragile layout
   dependencies. Teams can stop using `emitsh` and maintain emitted outputs by

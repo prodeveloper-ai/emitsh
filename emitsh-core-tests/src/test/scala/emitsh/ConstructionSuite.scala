@@ -16,7 +16,7 @@ class ConstructionSuite extends AnyFunSuite:
   private def single(program: String): AndOrNode = AndOrNode.Single(node(program))
 
   test("a command keeps its program and its arguments, one word each unless it is a spread"):
-    val command = ext.typedCmd[Str](file, "two words", 3, fileVar, home, firstArg, allArgs)
+    val command = ext.typedCmd[Str](file, "two words", 3, fileVar, envVar[Path]("HOME"), firstArg, allArgs)
     val words = List(
       Word.lit("two words"),
       Word.lit("3"),
@@ -69,7 +69,7 @@ class ConstructionSuite extends AnyFunSuite:
 
   test("a script holds its target, its capabilities and its statements in order"):
     val script = Target.Bash32.withCaps(Caps.mktemp).script:
-      posixOp(a)
+      emitsh.run(a)
       nested:
         bashOp(b)
         mktempOp(a && b)
@@ -91,7 +91,7 @@ class ConstructionSuite extends AnyFunSuite:
   test("the fallback of a capture is kept with it, and does not run in the block around it"):
     var kept = Option.empty[WithFallback[Str]]
     val script = Target.Posix2017.script:
-      kept = Some(captured(a) orElse posixOp(b))
+      kept = Some(capture(a) orElse emitsh.run(b))
     assert(kept.map(f => (f.capture.commands, f.fallback)) == Some((a.ast, List(Stmt.Run(b.ast)))))
     assert(script.main == Nil)
 

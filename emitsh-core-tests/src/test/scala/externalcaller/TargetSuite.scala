@@ -16,7 +16,7 @@ class TargetSuite extends AnyFunSuite, CompileChecks:
     accepts("Target.Bash32.script:\n  ()")
 
   test("PR-1: the missing target is the only error, whatever the body needs"):
-    val errors = compiletime.testing.typeCheckErrors("script { posixOp(ok); bashOp(ok); mktempOp(ok) }")
+    val errors = compiletime.testing.typeCheckErrors("script { emitsh.run(ok); bashOp(ok); mktempOp(ok) }")
     assert(errors.map(_.message.takeWhile(_ != ',')) == List("A script must declare its target"))
 
   test("PR-1: an error in the body of a script without a target is still reported"):
@@ -60,20 +60,20 @@ class TargetSuite extends AnyFunSuite, CompileChecks:
   test("a script is not opened inside another, where its operations would reach the outer block"):
     val reason = "A script cannot be written inside another script or block"
     refuses("Target.Bash32.script { Target.Posix2017.script { bashOp(ok) } }")(reason, "Define it outside")
-    refuses("Target.Posix2017.script { Target.Posix2017.script { posixOp(ok) } }")(reason)
+    refuses("Target.Posix2017.script { Target.Posix2017.script { emitsh.run(ok) } }")(reason)
     refuses("Target.Posix2017.script { nested { val inner = Target.Posix2017.script(()) } }")(reason)
-    refuses("Target.Posix2017.script { captured(ok) orElse { Target.Bash32.script(()) } }")(reason)
+    refuses("Target.Posix2017.script { capture(ok) orElse { Target.Bash32.script(()) } }")(reason)
     refuses("def helper()(using Builder[Posix2017, Mktemp]) = Target.Posix2017.script(())")(reason)
 
   test("a script is defined wherever no other one is being written"):
-    accepts("val s = Target.Posix2017.script { posixOp(ok) }")
+    accepts("val s = Target.Posix2017.script { emitsh.run(ok) }")
     accepts("def s(command: AndOr[?]) = Target.Bash32.withCaps(Caps.mktemp).script { bashOp(command); mktempOp(command) }")
-    accepts("object scripts { lazy val all = List(Target.Posix2017.script(()), Target.Posix2017.script(posixOp(ok))) }")
+    accepts("object scripts { lazy val all = List(Target.Posix2017.script(()), Target.Posix2017.script(emitsh.run(ok))) }")
     accepts("def s = Target.Posix2017.script(()); Target.Bash32.script { val ids = s.capIds }")
 
   test("the fallback of a capture gives exactly what the block around it gives"):
-    refuses("Target.Posix2017.script { val f = captured(ok) orElse bashOp(ok) }")("requires target emitsh.Bash32")
-    accepts("Target.Bash32.script { val f = captured(ok) orElse bashOp(ok) }")
+    refuses("Target.Posix2017.script { val f = capture(ok) orElse bashOp(ok) }")("requires target emitsh.Bash32")
+    accepts("Target.Bash32.script { val f = capture(ok) orElse bashOp(ok) }")
 
   test("a script has the target and the capabilities it was written for in its type"):
     refuses("val s: Script[Posix2017, Capability] = Target.Bash32.script { () }")("Required: emitsh.ast.Script[emitsh.Posix2017, emitsh.Capability]")
