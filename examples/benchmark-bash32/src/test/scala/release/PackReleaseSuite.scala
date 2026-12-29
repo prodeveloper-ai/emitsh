@@ -110,7 +110,7 @@ class PackReleaseSuite extends AnyFunSuite, ParallelTestExecution:
       }
 
     test(s"a signal leaves no temporary folder, and no archive (${shell.id})"):
-      assume(shell.container.isDefined, "this runs only in the containers of ci/run-matrix.sh")
+      assume(shell.isIsolated, "this runs only in the containers of ci/run-matrix.sh")
       places { p =>
         val slow   = "tar" -> "echo ready >&2; exec sleep 20"
         val env    = Map("TMPDIR" -> p.tmp.toString)

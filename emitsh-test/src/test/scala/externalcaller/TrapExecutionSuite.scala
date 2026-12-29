@@ -82,7 +82,7 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
   protected def inContainers(name: String)(check: Shell => Unit): Unit =
     for shell <- shells do
       test(s"$name (${shell.id})"):
-        assume(shell.container.isDefined, "this runs only in the containers of ci/run-matrix.sh")
+        assume(shell.isIsolated, "this runs only in the containers of ci/run-matrix.sh")
         check(shell)
 
   protected def left(dir: File): Set[String] = dir.toFile.list.toSet
@@ -95,13 +95,14 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
       args: List[String] = Nil,
       stubs: Map[String, String] = Map.empty,
       config: CompileConfig = CompileConfig.default,
+      slashes: String = "",
   ): ExecResult =
     TempDir("emitsh traps") { root =>
       val tmp    = Files.createDirectory(root.resolve(name))
       val others = List("a.abcdef", "b.ABCDEF", "a", "a.XXXXXX", "-rf")
       others.foreach(other => Files.writeString(Files.createDirectory(tmp.resolve(other)).resolve("kept"), ""))
       val result =
-        ShRunner.runScript(script, shell, args, Map("TMPDIR" -> tmp.toString), stubs = stubs, config = config)
+        ShRunner.runScript(script, shell, args, Map("TMPDIR" -> s"$tmp$slashes"), stubs = stubs, config = config)
       assert(left(tmp) == others.toSet, result)
       assert(others.forall(other => left(tmp.resolve(other)) == Set("kept")), result)
       assert(left(root) == Set(name), result)
@@ -113,6 +114,9 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
       val result = leavesNothing(tmps(twoFolders), shell, name)
       assert(result.exitCode == 0 && result.stderr == "", (name, result))
       assert(result.stdout.endsWith("both there\n"), (name, result))
+    // On macOS the usual TMPDIR ends with a slash.
+    for slashes <- List("/", "//") do
+      assert(leavesNothing(tmps(twoFolders), shell, slashes = slashes) == ExecResult(0, "both there\n", ""), slashes)
 
   inContainers("FR-28: a relative TMPDIR is right after a cd, and one that cannot be used ends the script"): shell =>
     TempDir("emitsh traps") { root =>
@@ -446,7 +450,7 @@ class TrapExecutionSuite extends AnyFunSuite, ParallelTestExecution:
         exportVar(envVar[Str]("MAIN"))
         mktempDir("a")
         sh(say("went on"))
-      val stub = Map("mktemp" -> "/bin/mktemp \"$@\"; kill -s TERM \"$MAIN\"")
+      val stub = Map("mktemp" -> "PATH=/usr/bin:/bin mktemp \"$@\"; kill -s TERM \"$MAIN\"")
       for tmpdir <- List("t", s"$root/t") do
         Files.createDirectories(root.resolve("t"))
         val result = ShRunner.runScript(script, shell, env = Map("TMPDIR" -> tmpdir), stubs = stub)

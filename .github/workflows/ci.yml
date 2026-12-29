@@ -68,4 +68,7 @@ jobs:
         with: { distribution: temurin, java-version: '21' }
       - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: test "$(/bin/bash -c 'echo $BASH_VERSION')" = '3.2.57(1)-release'
+      # GitHub throws this machine away, so the tests run here that could remove the wrong folder. They need both this variable
+      # and the one of GitHub Actions.
       - run: PATH="/bin:$PATH" sbt --server testFull
+        env: { EMITSH_THROWAWAY_MACHINE: 'yes' }

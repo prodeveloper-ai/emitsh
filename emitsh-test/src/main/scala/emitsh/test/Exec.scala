@@ -26,23 +26,27 @@ private[test] object Exec:
     synchronized(Files.write(file, text.getBytes(UTF_8)))
     Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"))
 
-  /** `during` gets the process while it runs. */
+  /** `inOwnGroup` gives the command a process group of its own, if there is a way to do so. `during` gets the process while it runs. */
   def run(
       command: List[String],
       cwd: Path,
       env: Map[String, String],
       stdin: String,
+      inOwnGroup: Boolean = false,
       during: Running => Unit = _ => (),
   ): ExecResult =
     TempDir("emitsh-io") { io =>
       val (in, out, err) = (io.resolve("in"), io.resolve("out"), io.resolve("err"))
       Files.write(in, stdin.getBytes(UTF_8))
-      val builder = ProcessBuilder(command*)
+      val leads   = if inOwnGroup then OwnGroup.command(command) else None
+      val builder = ProcessBuilder(leads.getOrElse(command)*)
         .directory(cwd.toFile)
         .redirectInput(in.toFile)
         .redirectOutput(out.toFile)
         .redirectError(err.toFile)
-      env.foreach((name, value) => builder.environment().put(name, value))
+      (env ++ (if leads.isDefined then OwnGroup.env else Map.empty)).foreach((name, value) =>
+        builder.environment().put(name, value)
+      )
       val process = synchronized(builder.start())
       // What the command has started would go on without it, and write into a folder that is about to be deleted.
       def end(): Unit =
@@ -57,17 +61,17 @@ private[test] object Exec:
           () => process.isAlive,
           () => Some(process.pid),
           (signal, to) =>
-            if signal == Signal.QUIT then
+            if signal == Signal.QUIT && leads.isEmpty then
               throw IllegalArgumentException(
                 "QUIT does not reach a script that Java starts on this machine: Java holds that signal back for itself, and for " +
                   "what it starts. Run the test through ci/run-matrix.sh."
               )
-            if to == SignalTo.Group then
+            if to == SignalTo.Group && !(leads.isDefined && ThrowawayMachine.isThis) then
               throw IllegalArgumentException(
                 "a signal goes to the whole process group only in a container, where it can reach nothing but the script. Run the test " +
                   "through ci/run-matrix.sh, or send the signal to the shell alone."
               )
-            send(signal.toString)
+            if to == SignalTo.Group then OwnGroup.signal(process, signal.toString) else send(signal.toString)
         ))
       catch
         case failure: Throwable =>

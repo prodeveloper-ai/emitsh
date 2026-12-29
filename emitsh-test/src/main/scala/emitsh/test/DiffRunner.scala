@@ -144,7 +144,8 @@ object DiffRunner:
       val result =
         try
           ShRunner.withStubs(stubs, shell, env, ISO_8859_1): withStubs =>
-            shell.runWhile(command, place.resolve("work"), withStubs, stdin): running =>
+            shell.runWhile(command, place.resolve("work"), withStubs, stdin, processes.wantsGroup): running =>
+              if shell.container.isEmpty then processes.group = running.pid
               if !running.hasEnded(seconds) then
                 throw AssertionError(s"$title has not ended after $seconds s. It has printed:\n${running.output}")
               if !processes.await(limit) then

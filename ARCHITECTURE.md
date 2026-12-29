@@ -1624,7 +1624,11 @@ Key Stage 4 rendering invariants (`CR-6`):
     to send signals: `SignalTo.Shell`, as from `kill`, or `SignalTo.Group`, as from
     Ctrl-C. A group gets one only in the container of a pinned shell, where the
     script has a process group of its own through `setsid`; for a shell of this
-    machine the test is refused. A signal is sent only while the number still
+    machine the test is refused. The exception is a machine of CI that is thrown away
+    afterwards (`Shell.isIsolated`): there Perl makes the group, and `ps` has to
+    confirm it before each signal. Such a machine is named by two variables together,
+    `EMITSH_THROWAWAY_MACHINE=yes` and `GITHUB_ACTIONS=true`, so that nobody's own
+    computer is taken for one. A signal is sent only while the number still
     belongs to the script, and a test that fails ends its script.
   - `runFile(file, shell, cwd, args, env, stdin, stubs): ExecResult` runs a script
     file by the path its caller writes, which the script sees as `$0`.
@@ -1656,7 +1660,9 @@ Key Stage 4 rendering invariants (`CR-6`):
   - A script is over when all that it has started is. `FolderProcesses` finds these
     processes through `/proc`, by a path of the script's folder in their environment,
     their arguments, or as the folder that they run in. If one still runs at the time
-    limit, the test fails, and each is ended by its own number.
+    limit, the test fails, and each is ended by its own number. Where there is no
+    `/proc`, as on macOS, the script starts in a process group of its own, and `ps`
+    tells what is in the group or has such a path among its arguments.
   - A `DiffReport` holds both results and a `Difference` for each `Aspect`:
     `ExitCode`, `Stdout`, `Stderr`, `StubCalls(program)`, `StubOrder`, `File(path)`
     (contents, mode, or where a link leads), and `LeftBehind`, files in `TMPDIR` that
@@ -1710,7 +1716,8 @@ reason each negative snippet asserts a diagnostic substring.
 `ci/run-matrix.sh` runs the suites in the pinned containers of `ci/shells.tsv`, with
 supplementary `shellcheck`. The GitHub workflow runs the same script for every pull
 request and every push to `main`, and has a job for the Bash of macOS; until that job
-has passed, the macOS legs below are open:
+has passed, the macOS legs below are open. The machine of that job is a throwaway one,
+so the tests that could remove a wrong folder run there without a container:
 
 | Target Tier | Pinned CI Shells (Primary Oracle) | Secondary Hygiene |
 | :--- | :--- | :--- |

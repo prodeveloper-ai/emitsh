@@ -32,12 +32,12 @@ class ShellMatrixSuite extends AnyFunSuite:
         assert(run("printf '%s' \"$V|${UNKNOWN-unset}\"", "V" -> "a='b' \"\\\n").stdout == "a='b' \"\\\n|unset")
       }
 
-    test(s"${shell.id}: a script in a container can trap every signal, and has a process group of its own"):
-      assume(shell.container.nonEmpty, "the shell runs on this machine")
+    test(s"${shell.id}: a script in a container or in CI can trap every signal, and has a process group of its own"):
+      assume(shell.isIsolated, "the shell runs on this machine")
       TempDir("emitsh group") { dir =>
         val script = Files.write(
           dir.resolve("s.sh"),
-          "for s in INT QUIT PIPE TERM; do trap \"echo $s\" $s; kill -$s $$; done\nread -r pid name state parent group rest </proc/$$/stat\necho $((group - $$))\n".getBytes(
+          "for s in INT QUIT PIPE TERM; do trap \"echo $s\" $s; kill -$s $$; done\nif [ -d /proc ]; then read -r pid name state parent group rest </proc/$$/stat\nelse group=$(ps -o pgid= -p $$); fi\necho $((group - $$))\n".getBytes(
             "UTF-8"
           )
         )

@@ -87,7 +87,7 @@ class SiteConfigSuite extends AnyFunSuite, ParallelTestExecution:
         val fails = run(shell, tmp, Map("cp" -> "echo half >\"$3\"; exit 1"), "-o", file, "x")
         assert(fails.exitCode == 1 && fails.stdout == "", fails)
         assert(Files.readString(file) == "old\n" && files(out) == List("site.conf") && files(tmp) == Nil)
-        if shell.container.isDefined then
+        if shell.isIsolated then
           val ready  = tmp.resolveSibling("ready")
           val stubs  = Map("cp" -> "echo half >\"$3\"; : >\"$READY\"; exec sleep 20")
           val env    = Map("TMPDIR" -> tmp.toString, "READY" -> ready.toString)
@@ -119,7 +119,7 @@ class SiteConfigSuite extends AnyFunSuite, ParallelTestExecution:
 
     for (signal, status) <- List(Signal.INT -> 130, Signal.TERM -> 143) do
       test(s"$signal in the middle leaves no folder, and the old file as it was (${shell.id})"):
-        assume(shell.container.isDefined, "a signal goes to a process group only in the containers of ci/run-matrix.sh")
+        assume(shell.isIsolated, "a signal goes to a process group only in the containers of ci/run-matrix.sh")
         places { (tmp, out) =>
           val file = Files.writeString(out.resolve("site.conf"), "old\n")
           // What the program prints goes to a file in one of the folders, so it gives its sign elsewhere.

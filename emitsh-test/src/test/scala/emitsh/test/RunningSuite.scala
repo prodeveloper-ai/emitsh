@@ -16,7 +16,7 @@ class RunningSuite extends AnyFunSuite, ParallelTestExecution:
       assert(result.exitCode == 143 && result.stdout == "ready\n", result)
 
     test(s"a signal reaches all that the shell has started (${shell.id})"):
-      assume(shell.container.isDefined, "a signal goes to a process group only in the containers of ci/run-matrix.sh")
+      assume(shell.isIsolated, "a signal goes to a process group only in the containers of ci/run-matrix.sh")
       val result = ShRunner.runWhile(sleeps, shell): running =>
         running.awaitOutput("ready")
         running.send(Signal.INT, SignalTo.Group)
@@ -36,15 +36,43 @@ class RunningSuite extends AnyFunSuite, ParallelTestExecution:
       assert(said.contains("the script has ended without the text \"more\"") && said.contains("this is all"), said)
 
   test("what a signal cannot do safely, or at all, on this machine is refused"):
-    val shell = Shell("sh", Set("posix-2017"), List("sh"), None, None)
-    def said(signal: Signal, to: SignalTo) =
+    val turns = List("sh", "-c", "echo ready; while :; do :; done")
+    def said(signal: Signal, to: SignalTo) = TempDir("emitsh refused"): dir =>
       val refusal = intercept[IllegalArgumentException]:
-        ShRunner.runWhile(turns, shell): running =>
-          running.awaitOutput("ready")
-          running.send(signal, to)
+        Exec.run(
+          turns,
+          dir,
+          Map.empty,
+          "",
+          during = running => { running.awaitOutput("ready"); running.send(signal, to) },
+        )
       refusal.getMessage
     assert(said(Signal.INT, SignalTo.Group).contains("only in a container"))
     assert(said(Signal.QUIT, SignalTo.Shell).contains("Java holds that signal back"))
+
+  test("a program can have a process group of its own, and is the same in all else"):
+    assume(OwnGroup.command(List("sh")).isDefined, "there is no Perl on this machine")
+    TempDir("emitsh group") { dir =>
+      val script =
+        "ps -o pgid= -p $$ | tr -d ' '; echo $$ \"$0\" \"$V\" \"${PERL_BADLANG-unset}\" \"$PATH\"; for s in INT QUIT HUP; do " +
+          "trap \"echo $s\" $s; kill -s $s $$; done; exit 7"
+      val env = Map("V" -> "a  b", "LC_ALL" -> "xx_XX", "PATH" -> s"/usr/bin:/bin:$dir")
+      var pid = Option.empty[Long]
+      val result =
+        Exec.run(List("sh", "-c", script, "a name"), dir, env, "", inOwnGroup = true, running => pid = running.pid)
+      val number = pid.get
+      assert(result.stdout == s"$number\n$number a name a  b unset ${env("PATH")}\nINT\nQUIT\nHUP\n", result)
+      assert(result.exitCode == 7 && !result.stderr.contains("perl"), result)
+      // The shell is found as Java finds it, whatever PATH it gets.
+      assert(Exec.run(List("sh", "-c", "echo a"), dir, Map("PATH" -> "/nowhere"), "", inOwnGroup = true).stdout ==
+        "a\n")
+    }
+
+  test("a machine is a throwaway one only if its variable and that of GitHub Actions say so"):
+    val both = Map("EMITSH_THROWAWAY_MACHINE" -> "yes", "GITHUB_ACTIONS" -> "true")
+    assert(ThrowawayMachine.isNamedIn(both))
+    for name <- both.keys; value <- List(None, Some(""), Some("1"), Some("no")) do
+      assert(!ThrowawayMachine.isNamedIn(both - name ++ value.map(name -> _)), (name, value))
 end RunningSuite
 
 object RunningSuite:

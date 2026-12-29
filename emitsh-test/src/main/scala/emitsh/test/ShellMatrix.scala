@@ -19,15 +19,29 @@ final case class Shell(
     versionProbe: Option[(String, String)],
     container: Option[Container],
 ):
+  /** Whether a script can do no harm here: in a container, or on a machine of CI that is thrown away after the tests. Test a cleanup that
+    * could remove the wrong folder, and a signal to a whole process group, only where this is so.
+    */
+  def isIsolated: Boolean = container.isDefined || ThrowawayMachine.isThis
+
   /** Runs the shell with these arguments, such as the path of a script and the script's own arguments. */
   def run(args: List[String], cwd: Path, env: Map[String, String] = Map.empty, stdin: String = ""): ExecResult =
     exec(program ++ args, cwd, env, stdin)
 
-  /** The same, with a look at the shell while it runs. */
-  private[test] def runWhile(args: List[String], cwd: Path, env: Map[String, String], stdin: String)(
+  /** The same, with a look at the shell while it runs.
+    *
+    * @param inOwnGroup whether the shell gets a process group of its own on this machine as well. In a container it always has one
+    */
+  private[test] def runWhile(
+      args: List[String],
+      cwd: Path,
+      env: Map[String, String],
+      stdin: String,
+      inOwnGroup: Boolean = false
+  )(
       during: Running => Unit
   ): ExecResult = container match
-    case None    => Exec.run(program ++ args, cwd, env, stdin, during)
+    case None    => Exec.run(program ++ args, cwd, env, stdin, inOwnGroup || ThrowawayMachine.isThis, during)
     case Some(c) => ContainerJobs.of(c).run(program ++ args, cwd, env, stdin, Some(during))
 
   /** The version the shell reports, when the matrix pins one. */
@@ -50,7 +64,7 @@ final case class Shell(
 
   private def exec(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
     container match
-      case None    => Exec.run(command, cwd, env, stdin)
+      case None    => Exec.run(command, cwd, env, stdin, ThrowawayMachine.isThis)
       case Some(c) => ContainerJobs.of(c).run(command, cwd, env, stdin)
 
 /** A running container, and the program that reaches it: podman or docker. */

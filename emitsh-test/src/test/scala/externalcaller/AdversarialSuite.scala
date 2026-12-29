@@ -117,7 +117,7 @@ class AdversarialSuite extends AnyFunSuite, ParallelTestExecution:
   // The scripts here remove a folder, and a name that is read wrongly could lead them to another one.
   inEveryMode("VR-6: a temporary folder is made in a TMPDIR of any name, and goes", ShellMatrix.shells): shell =>
     config =>
-      assume(ShellMatrix.isPinned, "this runs only in the containers of ci/run-matrix.sh")
+      assume(shell.isIsolated, "this runs only in the containers of ci/run-matrix.sh")
       TempDir("emitsh tmpdir") { dir =>
         for name <- Adversarial.fileNames do
           val place  = Files.createDirectories(dir.resolve(name))

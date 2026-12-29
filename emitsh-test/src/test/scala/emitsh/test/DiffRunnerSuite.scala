@@ -12,6 +12,16 @@ class DiffRunnerSuite extends AnyFunSuite, ParallelTestExecution:
   private def inEveryShell(name: String)(check: Shell => Unit): Unit =
     for shell <- ShellMatrix.shells do test(s"$name (${shell.id})")(check(shell))
 
+  /** For what a script leaves running: on a machine that has `/proc`, also in the way that macOS needs. */
+  private def inEveryWay(name: String)(check: Shell => Unit): Unit =
+    for
+      shell  <- ShellMatrix.shells
+      withPs <- if shell.container.isDefined then List(false) else List(FolderProcesses.withPs.value, true).distinct
+    do
+      test(
+        s"$name (${shell.id}${if withPs then ", with ps" else ""})"
+      )(FolderProcesses.withPs.withValue(withPs)(check(shell)))
+
   /** Calls `use` with a file that holds this script. */
   private def old[A](text: String)(use: File => A): A =
     TempDir("emitsh old")(dir => use(Files.writeString(dir.resolve("job.sh"), text)))
@@ -59,7 +69,9 @@ class DiffRunnerSuite extends AnyFunSuite, ParallelTestExecution:
       ).differences.map(_.aspect)
     assert(run("tool-x \"$b\"") == List(Aspect.StubCalls("tool-x")))
     assert(run("ln -s \"$b\" l") == List(Aspect.File("l")) && run("ln -s \"/$b\" l") == List(Aspect.File("l")))
-    assert(run("echo a >\"$b\"").size == 2)
+    // The file system of macOS refuses a name that is no text.
+    if TempDir("emitsh name")(shell.run(List("-c", ": >\"$(printf 'a\\377')\""), _)).exitCode == 0 then
+      assert(run("echo a >\"$b\"").size == 2)
     val same = old("tool-x ü; echo a >ü; ln -s ü l")(DiffRunner.run(
       _,
       raw("tool-x ü; echo a >ü; ln -s ü l"),
@@ -157,7 +169,7 @@ class DiffRunnerSuite extends AnyFunSuite, ParallelTestExecution:
     assert(run(closed, "echo a").contains("the old script has not ended after 1 s"))
     assert(run("echo a", forever).contains("the new script has not ended after 1 s"))
 
-  inEveryShell("IR-4: what goes on in the background belongs to the script"): shell =>
+  inEveryWay("IR-4: what goes on in the background belongs to the script"): shell =>
     val late = "(sleep 1; echo x >late; echo y) >&2 &"
     assert(report(late, ":", shell).differences.map(_.aspect) == List(Aspect.Stderr, Aspect.File("late")))
     val both = report(late, late, shell)
@@ -167,7 +179,7 @@ class DiffRunnerSuite extends AnyFunSuite, ParallelTestExecution:
     if ShellMatrix.isPinned then
       report("setsid sh -c 'sleep 1; echo x >late' &", "sh -c '(sleep 1; echo x >late) & :'", shell).assertEquivalent()
 
-  inEveryShell("IR-4: a process in the background is found by its folder, its environment or its arguments"): shell =>
+  inEveryWay("IR-4: a process in the background is found by its folder, its environment or its arguments"): shell =>
     for start <- List(
         "env -i /bin/sh -c 'sleep 1; echo x >late' &",
         "(cd / && exec sh -c 'sleep 1; echo x >\"$HOME/late\"') &",
@@ -175,7 +187,35 @@ class DiffRunnerSuite extends AnyFunSuite, ParallelTestExecution:
       )
     do assert(report(start, ":", shell).differences.map(_.aspect) == List(Aspect.File("late")), start)
 
-  inEveryShell("IR-4: nothing of a script goes on after its test has failed"): shell =>
+  inEveryWay("IR-4: a process that has left the group of its script is found by its arguments"): shell =>
+    assume(OwnGroup.command(List("sh")).isDefined, "there is no Perl on this machine")
+    val leaves = "perl -e 'use POSIX; setsid(); exec @ARGV' /bin/sh -c 'sleep 1; echo x >\"$0\"' \"$PWD/late\" &"
+    if shell.container.isEmpty then
+      assert(report(leaves, ":", shell).differences.map(_.aspect) == List(Aspect.File("late")))
+
+  inEveryWay("IR-4: only what belongs to a script is ended"): shell =>
+    if shell.container.isEmpty then
+      TempDir("emitsh other") { dir =>
+        def start(more: String*) =
+          val command = List("sh", "-c", "sleep 30; :", "sh") ++ more
+          ProcessBuilder(OwnGroup.command(command).getOrElse(command)*).start()
+        // The arguments of the second one look as if the first one had a line with the folder in it.
+        val other = start()
+        val own   = start(s"a\n${other.pid} ${other.pid} S $dir/a/")
+        try
+          val processes = FolderProcesses(shell, dir.resolve("a"))
+          // As if the number of the script's group had gone to another program.
+          processes.group = Some(other.pid)
+          assert(!processes.await(System.nanoTime()))
+          processes.end()
+          assert(!own.isAlive && other.isAlive)
+        finally
+          for process <- List(other, own) do
+            process.descendants.forEach(child => { val _ = child.destroyForcibly() })
+            val _ = process.destroyForcibly()
+      }
+
+  inEveryWay("IR-4: nothing of a script goes on after its test has failed"): shell =>
     TempDir("emitsh beat") { dir =>
       val beat = s"n=0; while [ $$n -lt 100 ]; do n=$$((n + 1)); echo a >>'$dir/beat'; sleep 0.1; done"
       def ends(legacy: String, message: String) =
