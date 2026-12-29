@@ -77,6 +77,11 @@ class SiteConfigSuite extends AnyFunSuite, ParallelTestExecution:
       }
 
     test(s"the old file stays when the copy fails or is interrupted (${shell.id})"):
+      // Some builds of BusyBox, that of Ubuntu among them, have a cp of their own, which no stub can replace.
+      assume(
+        shell.container.isDefined || shell.id != "busybox",
+        "only the pinned BusyBox is known to take the stub of cp"
+      )
       places { (tmp, out) =>
         val file  = Files.writeString(out.resolve("site.conf"), "old\n")
         val fails = run(shell, tmp, Map("cp" -> "echo half >\"$3\"; exit 1"), "-o", file, "x")

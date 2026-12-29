@@ -124,9 +124,9 @@ harness, and verify the pinned CI shell matrix before writing compiler logic.
     compiles and one smoke negative snippet fails with captured diagnostics.
   - All pinned Linux legs run locally in containers with one command
     (`ci/run-matrix.sh`) and report the expected Scala, shell, and `shellcheck`
-    versions. The GitHub Actions workflow runs the same command; until the
-    repository has a remote, the local run is the gate, and the macOS leg stays
-    listed as open in each milestone's review summary.
+    versions. The GitHub Actions workflow runs the same command; until it
+    has proved itself on GitHub, the local run is the gate, and the macOS leg
+    stays listed as open.
 
 ---
 
@@ -184,7 +184,7 @@ ShellCheck-clean `POSIX.1-2017` vertical slice proving Benchmark 1 and early
 single-file `scala-cli` ergonomics.
 
 - **Deliverables:**
-  1. Core `emitsh.ast` nodes (designed anew): `ScopeId`, `WordPart` (`Lit`,
+  1. Core `emitsh.ast` nodes: `ScopeId`, `WordPart` (`Lit`,
      `VarRef`, `SpecialParam`, `Capture`, `Arith`), `Word`, `ArithExpr`
      (`FR-3`), `ArgItem` (`Single`, `AllPositional`), `Pipeline` (`Cmd`,
      `Pipe`), `AndOr`, `Stmt` (`Run`, `Assign`, `Reassign`, `Exit`),

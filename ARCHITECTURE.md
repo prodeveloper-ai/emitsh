@@ -5,6 +5,9 @@ model, compiler pipeline, macro boundaries, and verification harness for
 **`emitsh` v1** (`POSIX.1-2017` + `Bash 3.2+` + orthogonal utility
 capabilities), designed to satisfy `REQUIREMENTS.md` and `VISION.md`.
 
+It describes version 1 as it will be. Parts of it are not built yet: `PLAN.md`
+says which milestone brings what, and `README.md` which of them are done.
+
 ---
 
 ## 1. Architectural Principles
