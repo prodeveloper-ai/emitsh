@@ -198,7 +198,8 @@ private final class Render(
       line(s"until ${cond(condition)}; do") :: block(body, at.before) ::: List(closing("done", redirects, at))
     case Stmt.ForIn(name, _, items, body, redirects, _) =>
       (if UnusedVars.usesStatus(stmt) then Nil else local(name, at)) :::
-        line(s"for $name in${items.map(i => s" ${item(i)}").mkString}; do") ::
+        line(s"for $name in${items.map(i => s" ${loopItem(i)}").mkString}; do") ::
+        items.collect { case files: Files => onlyFiles(name, files.pattern) }.flatten.map(indent) :::
         block(body, at.before) :::
         List(closing("done", redirects, at))
     case Stmt.Match(value, branches, redirects) =>
@@ -524,6 +525,34 @@ private final class Render(
     case ArgItem.AllPositional => "\"$@\""
     // Up to 4.3 Bash takes an empty array for a variable that is not set, which `set -u` does not allow.
     case ArgItem.AllArray(name, _) => s"$${$name[@]+\"$${$name[@]}\"}"
+
+  private def loopItem(one: ArgItem | Files): String = one match
+    case arg: ArgItem           => item(arg)
+    case Files(folder, matched) =>
+      // Two slashes at the start of a path are not one on every system.
+      val slash = folder.normal.lastOption match
+        case Some(WordPart.Lit(text)) if text.endsWith("/") => ""
+        case _                                              => "/"
+      s"${argument(folder)}$slash${pattern(matched)}"
+
+  /** Goes on with the next round unless the variable holds a file that matches. Where none does, the shell hands over the pattern. */
+  private def onlyFiles(name: String, matched: CasePattern): List[String] =
+    val pieces = matched match
+      case CasePattern.Literal(text) => List(Pattern.Piece.Text(text))
+      case CasePattern.Glob(text)    => Pattern.pieces(text)
+    // The folder and the one above it match .* in every shell but the newest Bash.
+    val folders = pieces.headOption.collect { case Pattern.Piece.Text("." | "..") =>
+      s".|..) ${OwnCommand.Continue.text} ;;"
+    }
+    // A file can have the name [ab], which the pattern [ab] does not match. With * and ? alone, a pattern matches its own text.
+    val matches = if pieces.exists { case Pattern.Piece.Bracket(_, _) => true; case _ => false } then
+      List(s"${pattern(matched)}) ;;", s"*) ${OwnCommand.Continue.text} ;;")
+    else Nil
+    val arms = folders.toList ::: matches
+    val file = s"\"$$$name\""
+    (if arms.isEmpty then Nil else s"case $${$name##*/} in" :: arms.map(indent) ::: List("esac")) :::
+      // A link that leads nowhere is a file too.
+      List(s"[ -e $file ] || [ -L $file ] || ${OwnCommand.Continue.text}")
 
   private def redirect(r: Redirect): String = r match
     case Redirect.ToFile(fd, path, append) =>

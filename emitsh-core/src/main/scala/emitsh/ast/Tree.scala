@@ -2,7 +2,7 @@ package emitsh.ast
 
 /** Everything a statement is made of. */
 private[emitsh] type Node =
-  Stmt | AssignRhs | NumFallback | Cond | AndOr | Pipeline | Redirect | ArgItem | Word | WordPart | ArithExpr
+  Stmt | AssignRhs | NumFallback | Cond | AndOr | Pipeline | Redirect | ArgItem | Files | Word | WordPart | ArithExpr
 
 private[emitsh] object Tree:
   /** These nodes and all that is inside them, in the order of the script. It keeps its own list of what is left, because a
@@ -75,6 +75,7 @@ private[emitsh] object Tree:
     case Redirect.ProcSubOut(_, commands)            => List(commands)
     case ArgItem.AllPositional                       => Nil
     case ArgItem.AllArray(_, _)                      => Nil
+    case Files(folder, _)                            => List(folder)
     case Word(parts)                                 => parts
     case WordPart.Capture(commands, _)               => List(commands)
     case WordPart.Arith(expr)                        => List(expr)

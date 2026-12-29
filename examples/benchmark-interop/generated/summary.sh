@@ -14,11 +14,13 @@ if ! [ -d "$from" ]; then
   printf '%s\n' "no folder $from" >&2
   exit 1
 fi
+# emitsh:raw
+readonly from report
 log_info "reading $from"
 total=0
 {
-  # emitsh:raw
-  for file in "$from"/*.log; do
+  for file in "${from:?}"/*.log; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
     if [ -f "$file" ]; then
       name=$(basename -- "$file") || exit 1
       lines=$(count_lines "$file") || lines=''

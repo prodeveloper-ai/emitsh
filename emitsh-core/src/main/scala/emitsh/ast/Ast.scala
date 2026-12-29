@@ -149,6 +149,11 @@ private[emitsh] enum ArgItem:
     case Single(word)                   => word.literal
     case AllPositional | AllArray(_, _) => None
 
+/** The files of a folder whose names match, which only a loop can go over: where none does, the shell hands over the pattern, and the
+  * loop has to leave that out.
+  */
+private[emitsh] final case class Files(folder: Word, pattern: CasePattern)
+
 private[emitsh] enum Fd:
   case Stdin, Stdout, Stderr
   case Custom(num: Int)
@@ -282,11 +287,11 @@ private[emitsh] enum Stmt:
   case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
   case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
 
-  /** The variable belongs to the scope of the body, and `isNumber` is that of [[Assign]]. */
+  /** The variable belongs to the scope of the body, and `isNumber` is that of [[Assign]]. A [[Files]] is the only item of its loop. */
   case ForIn(
       varName: String,
       scopeId: ScopeId,
-      items: List[ArgItem],
+      items: List[ArgItem | Files],
       body: List[Stmt],
       redirects: List[Redirect],
       isNumber: Boolean,

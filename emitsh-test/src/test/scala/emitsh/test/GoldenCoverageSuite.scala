@@ -30,6 +30,9 @@ class GoldenCoverageSuite extends AnyFunSuite:
     test(s"VR-2: the golden scripts hold every kind of $name"):
       assert(all.diff(nodes.collect(found).map(nameOf).toSet) == Set.empty)
 
+  test("VR-2: the golden scripts hold a loop over files"):
+    assert(nodes.exists { case Files(_, _) => true; case _ => false })
+
   check("Stmt", kinds[Stmt]) { case node: Stmt => node }
   check("Cond", kinds[Cond]) { case node: Cond => node }
   check("AndOr", kinds[AndOr]) { case node: AndOr => node }

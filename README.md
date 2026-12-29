@@ -11,7 +11,7 @@ The generated script needs no Scala, no JVM and no emitsh where it runs.
 > - There is no release, and nothing is on Maven Central. You build emitsh from this repository.
 > - The API changes without notice. Do not build on it yet.
 > - Scripts for POSIX `sh`, and for Bash 3.2 and newer, can be written and tested today. Existing shell scripts can be called from emitsh, and compared with what replaces them. The documentation is still being built.
-> - Every change is tested in containers with dash, BusyBox and Bash 3.2 and 5.2. The tests on macOS are set up, and have not passed there yet.
+> - Every change is tested in containers with dash, BusyBox and Bash 3.2 and 5.2, and on macOS with the Bash that it has.
 > - emitsh refuses many mistakes, and not all of them. [docs/refusals.md](docs/refusals.md) lists the known limits.
 
 ## An example

@@ -83,6 +83,23 @@ object ControlFlowGoldens:
       val port = define("port", parseNum(arg[Str](1)) orElse breakLoop())
       run(echo(port))
 
+  private val listed = Target.Posix2017.shFn1[Path, Str]("listed"): dir =>
+    val keep = define("keep", dir)
+    forEachFile("file", dir, glob("*"))(file => run(echo(file)))
+    forEachFile("other", keep / "sub", glob("*.log"))(other => run(echo(other)))
+
+  def files = Target.Posix2017.script:
+    val from = define("from", arg[Path](1))
+    forEachFile("file", from, glob("*.log"), Redirect.stdoutTo(path("out"))): file =>
+      run(echo(file))
+    forEachFile("hidden", from / "a b", glob(".*"))(_ => ())
+    forEachFile("version", path("/usr/lib"), glob("v[!0-9]*"))(version => run(echo(version)))
+    forEachFile("dots", path("/etc/"), glob(".[a' ]? (*)"))(dots => run(echo(dots)))
+    forEachFile("root", path("/"), glob("*"))(root => run(echo(root)))
+    forEachFile("set", envVar[Path]("DIR").orDefault(from), glob("it's *"))(set => run(echo(set)))
+    forEachFile("given", envVar[Path]("DIR").orFail("no DIR"), glob("*"))(given_ => run(echo(given_)))
+    run(listed(from))
+
   def hereDocs = Target.Posix2017.script:
     val name = define("name", "World")
     val page =
@@ -293,6 +310,66 @@ object ControlFlowGoldens:
         |  esac
         |  printf '%s\n' "$port"
         |done
+        |"""
+    ),
+    Goldens.posix(
+      "loops over files",
+      () => files,
+      """
+        |listed() {
+        |  _listed_keep=$1
+        |  for _listed_file in "${1:?}"/*; do
+        |    [ -e "$_listed_file" ] || [ -L "$_listed_file" ] || continue
+        |    printf '%s\n' "$_listed_file" || return
+        |  done
+        |  for _listed_other in "${_listed_keep:?}/sub"/*.log; do
+        |    [ -e "$_listed_other" ] || [ -L "$_listed_other" ] || continue
+        |    printf '%s\n' "$_listed_other" || return
+        |  done
+        |}
+        |
+        |from=$1
+        |for file in "${from:?}"/*.log; do
+        |  [ -e "$file" ] || [ -L "$file" ] || continue
+        |  printf '%s\n' "$file"
+        |done >out
+        |for hidden in "${from:?}/a b"/.*; do
+        |  case ${hidden##*/} in
+        |    .|..) continue ;;
+        |  esac
+        |  [ -e "$hidden" ] || [ -L "$hidden" ] || continue
+        |  :
+        |done
+        |for version in /usr/lib/v[!0-9]*; do
+        |  case ${version##*/} in
+        |    v[!0-9]*) ;;
+        |    *) continue ;;
+        |  esac
+        |  [ -e "$version" ] || [ -L "$version" ] || continue
+        |  printf '%s\n' "$version"
+        |done
+        |for dots in /etc/.[a''\'''' ']?' ('*')'; do
+        |  case ${dots##*/} in
+        |    .|..) continue ;;
+        |    .[a''\'''' ']?' ('*')') ;;
+        |    *) continue ;;
+        |  esac
+        |  [ -e "$dots" ] || [ -L "$dots" ] || continue
+        |  printf '%s\n' "$dots"
+        |done
+        |for root in /*; do
+        |  [ -e "$root" ] || [ -L "$root" ] || continue
+        |  printf '%s\n' "$root"
+        |done
+        |for set in "${DIR:-${from:?}}"/'it'\''s '*; do
+        |  [ -e "$set" ] || [ -L "$set" ] || continue
+        |  printf '%s\n' "$set"
+        |done
+        |for given in "${DIR:?"no DIR"}"/*; do
+        |  [ -e "$given" ] || [ -L "$given" ] || continue
+        |  printf '%s\n' "$given"
+        |done
+        |listed "$from"
         |"""
     ),
     Goldens.posix(

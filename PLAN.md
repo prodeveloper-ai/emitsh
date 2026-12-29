@@ -559,7 +559,7 @@ Section 1.2.)
 | **`SR-10`** | **M7** (core M2-M3) | Automated (quoting snapshots + `VR-6` `Adversarial` corpus on `VR-4` shells). |
 | **`SR-11`** | **M6** (POSIX M1-M2) | Automated (`VR-1` spread rejection + `"$@"` & `${arr[@]+"${arr[@]}"}` shell tests). |
 | **`FR-1`, `FR-3`, `FR-5`-`FR-7`, `AR-1`, `AR-7`** | **M2** (core cleanup M0) | Automated (unit/snapshot tests + Benchmark 1 on `VR-4` shells + `shellcheck`). |
-| **`FR-2`, `FR-4`, `FR-8`-`FR-14`, `FR-30`** | **M3** (core `FR-2` M2) | Automated (unit/snapshot/Stage 3 tests + execution on all `POSIX.1-2017` `VR-4` shells). |
+| **`FR-2`, `FR-4`, `FR-8`-`FR-14`, `FR-30`, `FR-31`** | **M3** (core `FR-2` M2) | Automated (unit/snapshot/Stage 3 tests + execution on all `POSIX.1-2017` `VR-4` shells). |
 | **`FR-15`, `FR-29`, `AR-3`, `CR-4`** | **M5** (hoisting M4, `UnusedPureVar` M3) | Automated (Stage 1/3 tests `ES009`/`ES012`, signal tests, Benchmark 2). |
 | **`FR-16`, `AR-2`, `AR-5`, `CR-1`, `VR-3`** | **M4** (script `FR-16` M3) | Automated (4-stage tests, `ES001`/`ES005`/`ES006`, `ShRunner.runFn`, Benchmark 4 POSIX). |
 | **`FR-17`-`FR-22`, `FR-28`, `AR-4`, `AR-8`, `CR-2`, `CR-3`, `CR-5`, `CR-6`** | **M6** (POSIX M2-M5) | Automated (all `ES001`-`ES023` tests, determinism/snapshot suites, Benchmark 3 & 4 on `VR-4`). |

@@ -185,6 +185,7 @@ class FunctionChecksSuite extends AnyFunSuite:
       ("defineRead", "x", { defineRead("x"); () }),
       ("defineLastStatus", "x", { defineLastStatus("x"); () }),
       ("forEach", "x", forEach("x", 1)(_ => ())),
+      ("forEachFile", "x", forEachFile("x", path("/"), glob("*"))(_ => ())),
       ("whileRead", "x", whileRead("x", Redirect.stdinFrom(path("/dev/null")))(_ => ())),
       ("background", "x", { background("x", trueCmd); () }),
     )
@@ -233,13 +234,16 @@ class FunctionChecksSuite extends AnyFunSuite:
     "a branch"                 -> (c => when(yes)(()).elif(yes)(sh(c()))),
     "otherwise"                -> (c => when(yes)(()).otherwise(sh(c()))),
     "a loop"                   -> (c => loopWhile(yes)(sh(c()))),
-    "the condition of a loop"  -> (c => loopUntil(succeeds(c()))(())),
-    "matchOn"                  -> (c => matchOn(lit2)(caseOf(glob("*"))(sh(c())))),
-    "a subshell"               -> (c => subshell()(sh(c()))),
-    "a group"                  -> (c => group()(sh(c()))),
-    "a background job"         -> (c => { background("job", c()); () }),
-    "a redirected call"        -> (c => sh(c().redirectStdout(path("x")).stderrToStdout)),
-    "a here-document"          -> (c => sh(cmd("cat").hereDoc(hereDocExpanded("EOF", capture(c()).unsafeInline)))),
+    "a loop over files"        -> (c => forEachFile("f", path("/"), glob("*"))(_ => sh(c()))),
+    "the folder of a loop"     ->
+      (c => forEachFile("f", path("/") / capture(c()).unsafeInline, glob("*"))(_ => ())),
+    "the condition of a loop" -> (c => loopUntil(succeeds(c()))(())),
+    "matchOn"                 -> (c => matchOn(lit2)(caseOf(glob("*"))(sh(c())))),
+    "a subshell"              -> (c => subshell()(sh(c()))),
+    "a group"                 -> (c => group()(sh(c()))),
+    "a background job"        -> (c => { background("job", c()); () }),
+    "a redirected call"       -> (c => sh(c().redirectStdout(path("x")).stderrToStdout)),
+    "a here-document"         -> (c => sh(cmd("cat").hereDoc(hereDocExpanded("EOF", capture(c()).unsafeInline)))),
   )
 
   private def lit2: Expr[Str] = str"x"
@@ -570,6 +574,7 @@ class FunctionChecksSuite extends AnyFunSuite:
         loopWhile(succeeds(pipe))(()),
         loopUntil(succeeds(pipe))(()),
         subshell()(when(succeeds(pipe))(())),
+        forEachFile("f", path("/"), glob("*"))(_ => when(succeeds(pipe))(())),
         group()(matchOn(str"x")(caseOf(glob("*"))(forEach("i", 1)(_ => when(succeeds(pipe))(()))))),
         when(no)(()).otherwise(when(succeeds(pipe))(())),
         { define("y", capture(trueCmd) orElse when(succeeds(pipe))(())); () },
@@ -601,6 +606,7 @@ class FunctionChecksSuite extends AnyFunSuite:
         loopWhile(succeeds(pipe), away)(()),
         loopUntil(succeeds(pipe), away)(()),
         forEach("i", 1)(_ => when(succeeds(pipe), away)(())),
+        forEachFile("f", path("/"), glob("*"), away)(_ => when(succeeds(pipe))(())),
         subshell(away)(when(succeeds(pipe))(())),
         group(away)(when(succeeds(pipe))(())),
         when(succeeds(fn("a")(sh(pipe))().discardAll))(()),
@@ -969,6 +975,7 @@ class FunctionChecksSuite extends AnyFunSuite:
         { define("n", capture(pwd()) orElse exit(1)); sh(option) },
         { defineRead("n"); sh(option) },
         forEach("n", "a", "b")(_ => sh(option)),
+        forEachFile("n", path("/"), glob("*"))(_ => sh(option)),
         { generic(scriptPath); sh(option) },
       ).zipWithIndex
     do withClue(i)(HostAssert.assertCompiles(posix(body)))
@@ -1012,6 +1019,7 @@ class FunctionChecksSuite extends AnyFunSuite:
         ({ define("LC_ALL", "C"); () }, "LC_ALL"),
         ({ define("http_proxy", "x"); () }, "http_proxy"),
         (forEach("LANG", "C")(_ => ()), "LANG"),
+        (forEachFile("PATH", path("/"), glob("*"))(_ => ()), "PATH"),
         (when(yes) { defineRead("HOME"); () }, "HOME"),
       )
     do

@@ -24,7 +24,7 @@ private[test] final class ContainerJobs(container: Container):
     val command = List(
       container.engine, "exec", "-i", container.name, "xargs", "-n", "1", "-P", ContainerJobs.AtOnce.toString, "sh"
     )
-    ProcessBuilder(command*).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+    Exec.start(ProcessBuilder(command*).redirectError(ProcessBuilder.Redirect.INHERIT))
 
   private val reader = Thread(() => readEnds(process.inputReader(UTF_8)), s"jobs in ${container.name}")
   reader.setDaemon(true)

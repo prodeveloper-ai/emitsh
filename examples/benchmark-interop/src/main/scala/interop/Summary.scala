@@ -24,12 +24,13 @@ object Summary:
     when(!isDir(from)):
       run(echo(str"no folder $from").stdoutToStderr)
       exit(1)
+    // The old functions run in this shell and could change its variables. emitsh has no words to forbid that.
+    unsafeRawSh("readonly from report")
 
     run(Log.info(str"reading $from"))
     val total = define("total", 0)
     group(Redirect.stdoutTo(report)):
-      // emitsh has no words for the files that match a pattern. If none does, the shell gives the pattern itself.
-      forEach("file", unsafeRawExpr[Path]("\"$from\"/*.log")): file =>
+      forEachFile("file", from, glob("*.log")): file =>
         when(isFile(file)):
           val name  = define("name", capture(basename(file)) orElse exit(1))
           val lines = define("lines", parseNum(capture(Log.countLines(file)), trim = true) orElse exit(1))

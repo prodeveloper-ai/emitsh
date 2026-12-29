@@ -1,6 +1,7 @@
 package emitsh.ast
 
 import java.util.regex.Pattern
+import scala.annotation.tailrec
 import emitsh.target.TargetId
 
 /** What a simple command runs in the end. `command -p shift` and `builtin shift` run `shift`, so whoever looks for a command by
@@ -85,6 +86,35 @@ private[emitsh] final case class Invocation(
     val isOpen  = !found.isOver && found.rest.headOption.exists: first =>
       Invocation.isSpread(first) || counted && first.literal.isEmpty && Invocation.canStartWithDash(first)
     Option.when(isOpen)(Risk.HiddenOption(letter))
+
+  /** Whether it is `set -f`, after which the shell takes `*` for a character. None if only the running script knows the option. */
+  def stopsPatterns: Option[Boolean] = name match
+    case Some("set")   => setsNoglob(args)
+    case Some("shopt") =>
+      val (options, names) = args.span:
+        case ArgItem.Single(word) =>
+          word.normal.headOption.exists { case WordPart.Lit(t) => t.startsWith("-"); case _ => false }
+        case _ => true
+      val letters = options.flatMap(_.literal).mkString
+      if options.exists(_.literal.isEmpty) then None
+      else if !letters.contains('s') || !letters.contains('o') then Some(false)
+      else if names.exists(_.literal.contains("noglob")) then Some(true)
+      else Option.when(names.forall(_.literal.isDefined))(false)
+    case _ => Some(false)
+
+  @tailrec
+  private def setsNoglob(left: List[ArgItem]): Option[Boolean] = left match
+    case Nil           => Some(false)
+    case first :: rest => first.literal match
+        case Some(Invocation.Letters(sign, letters)) =>
+          // Each o takes the name of an option from the next argument.
+          val names = if letters.contains('o') then rest.take(letters.count(_ == 'o')) else Nil
+          if sign == "-" && (letters.contains('f') || names.exists(_.literal.contains("noglob"))) then Some(true)
+          else if names.exists(_.literal.isEmpty) then None
+          else setsNoglob(rest.drop(names.size))
+        // The arguments of the script start here.
+        case Some(_) => Some(false)
+        case None    => Option.when(!Invocation.canStartWithDash(first))(false)
 
   /** What is written here and belongs to a newer shell than those of the target, if it does. */
   def tooNewFor(target: TargetId): Option[String] =
@@ -253,6 +283,8 @@ private[emitsh] object Invocation:
     case ArgItem.AllPositional | ArgItem.AllArray(_, _) => None
 
   private val Flags = "(?s)[-+](.+)".r
+
+  private val Letters = "([-+])([A-Za-z]+)".r
 
   /** `test -v name`, which also calculates the index in the name. */
   private object IsSet:

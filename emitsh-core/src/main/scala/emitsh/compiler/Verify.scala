@@ -60,6 +60,7 @@ private[compiler] object Verify:
     tooNew(script, errors)
     masked(script, errors)
     joined(script, errors)
+    FileLoops(parts(script), script.functions, errors).check()
     val unit   = if script.isLibrary then "library" else "script"
     val needed = Caps.mktemp.ids.head
     for (context, body, has) <- ("script:main", script.main, script.caps.ids) ::

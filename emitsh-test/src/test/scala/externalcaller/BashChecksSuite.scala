@@ -251,6 +251,13 @@ class BashChecksSuite extends AnyFunSuite:
       )("its loop over \"i\" starts with a status", "before the loop")
     accepted(called { sh(cmd("b")); loop })
     accepted(called { val s = defineLastStatus("s"); forEach("i", 1, 2)(i => sh(echo(i, s))) })
+    // A loop over files starts each round with a look at the file, so its body cannot see a status from before.
+    accepted(called {
+      val first = defineLastStatus("first")
+      forEachFile("f", path("/"), glob("*")) { f =>
+        val s = defineLastStatus("s"); sh(echo(f, first, s))
+      }
+    })
     accepted(loop)
 
   test("ES011: a declaration that gives a value does not hide a failure"):

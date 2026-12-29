@@ -2,7 +2,6 @@ package externalcaller
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
-import java.util.concurrent.TimeUnit.SECONDS
 import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.*
@@ -114,15 +113,12 @@ class NumbersSuite extends AnyFunSuite, ParallelTestExecution:
 
   test("FR-3: a digit of another script is no digit, in a locale where [!0-9] takes it for one"):
     // The pinned images have no such locale, so the Bash of this machine is the one that can tell the difference.
+    val here = Shell("bash of this machine", Set("bash-3.2+"), List("bash"), versionProbe = None, container = None)
     TempDir("emitsh-locale") { dir =>
       def bash(text: String, args: String*): (String, Int) =
-        val file    = Files.write(dir.resolve("script.sh"), text.getBytes(UTF_8))
-        val builder = ProcessBuilder(("bash" :: file.toString :: args.toList)*).redirectErrorStream(true)
-        builder.environment.put("LC_ALL", "en_US.UTF-8")
-        val process = builder.start()
-        val out     = String(process.getInputStream.readAllBytes(), UTF_8)
-        assert(process.waitFor(10, SECONDS))
-        (out, process.exitValue)
+        val file   = Files.write(dir.resolve("script.sh"), text.getBytes(UTF_8))
+        val result = here.run(file.toString :: args.toList, dir, Map("LC_ALL" -> "en_US.UTF-8"))
+        (result.stdout + result.stderr, result.exitCode)
       assume(
         ShellMatrix.shells.nonEmpty && Files.isExecutable(java.nio.file.Path.of("/bin/bash")),
         "there is no Bash on this machine"

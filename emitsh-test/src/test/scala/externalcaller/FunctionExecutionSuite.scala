@@ -264,6 +264,12 @@ object FunctionExecutionSuite:
     ("otherwise", when(succeeds(falseCmd))(()).otherwise(sh(fail3)), Some(3)),
     ("matchOn", matchOn(str"x")(caseOf(glob("*"))(sh(fail3))), Some(3)),
     ("a loop", forEach("i", 1, 2)(_ => sh(fail3)), Some(3)),
+    ("a loop over files", forEachFile("f", path("/"), glob("*"))(_ => sh(fail3)), Some(3)),
+    (
+      "a loop over files into a folder that is not there",
+      forEachFile("f", path("/"), glob("*"), Redirect.stdoutTo(gone))(_ => sh(trueCmd)),
+      None
+    ),
     ("loopWhile", loopWhile(succeeds(trueCmd))(sh(fail3)), Some(3)),
     ("loopUntil", loopUntil(succeeds(falseCmd))(sh(fail3)), Some(3)),
     ("a group", group() { sh(fail3); sh(trueCmd) }, Some(3)),
@@ -292,6 +298,8 @@ object FunctionExecutionSuite:
     when(n > 5)(sh(say("large")))
   private val loops = P.shFn0[Str]("loops"):
     forEach("i", 1, 2)(i => when(i > 5)(sh(say("large"))))
+    forEachFile("f", path("/"), glob("*"))(f => when(f === "")(sh(say("empty"))))
+    forEachFile("none", path("/no such folder"), glob("*"))(_ => sh(fail3))
   private val yes = P.shFn0[Str]("says_yes")(sh(quiet(1) && loops() && say("said yes")))
 
   private def harmless = P.script { sh(quiet(1)); sh(loops()); sh(say("end")); sh(yes()) }

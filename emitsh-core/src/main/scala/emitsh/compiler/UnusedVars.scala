@@ -109,12 +109,14 @@ private[compiler] object UnusedVars:
 
   /** Whether the statement, or the first one inside it, takes the `$?` of the one before. */
   def usesStatus(stmt: Stmt): Boolean = stmt match
-    case Stmt.SaveLastStatus(_, _, _)    => true
-    case Stmt.Group(body, _)             => body.headOption.exists(usesStatus)
-    case Stmt.Subshell(body, _)          => body.headOption.exists(usesStatus)
-    case Stmt.Match(_, branches, _)      => branches.exists(_._2.headOption.exists(usesStatus))
-    case Stmt.ForIn(_, _, _, body, _, _) => body.headOption.exists(usesStatus)
-    case Stmt.RawSh(snippet, _)          => snippet.contains("$?") || snippet.contains("${?")
+    case Stmt.SaveLastStatus(_, _, _) => true
+    case Stmt.Group(body, _)          => body.headOption.exists(usesStatus)
+    case Stmt.Subshell(body, _)       => body.headOption.exists(usesStatus)
+    case Stmt.Match(_, branches, _)   => branches.exists(_._2.headOption.exists(usesStatus))
+    // A loop over files asks for each one whether it is there, and that is the status its body finds.
+    case Stmt.ForIn(_, _, List(Files(_, _)), _, _, _) => false
+    case Stmt.ForIn(_, _, _, body, _, _)              => body.headOption.exists(usesStatus)
+    case Stmt.RawSh(snippet, _)                       => snippet.contains("$?") || snippet.contains("${?")
     // Without a status of its own, this ends the script or the function with `$?`.
     case Stmt.Run(commands) => Tree.all(List(commands)).exists:
         case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "return"))

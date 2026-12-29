@@ -33,7 +33,7 @@ private[emitsh] abstract class Rewrite:
     case Stmt.While(c, body, redirects) => Stmt.While(cond(c), statements(body), redirects.map(redirect))
     case Stmt.Until(c, body, redirects) => Stmt.Until(cond(c), statements(body), redirects.map(redirect))
     case Stmt.ForIn(name, scope, items, body, redirects, isNumber) =>
-      named(name, scope)(Stmt.ForIn(_, _, items.map(item), statements(body), redirects.map(redirect), isNumber))
+      named(name, scope)(Stmt.ForIn(_, _, items.map(loopItem), statements(body), redirects.map(redirect), isNumber))
     case Stmt.Match(value, branches, redirects) =>
       Stmt.Match(word(value), branches.map((p, body) => p -> statements(body)), redirects.map(redirect))
     case Stmt.Subshell(body, redirects)         => Stmt.Subshell(statements(body), redirects.map(redirect))
@@ -107,6 +107,10 @@ private[emitsh] abstract class Rewrite:
     case ArgItem.Single(value)         => ArgItem.Single(word(value))
     case ArgItem.AllPositional         => arg
     case ArgItem.AllArray(name, scope) => named(name, scope)(ArgItem.AllArray(_, _))
+
+  private def loopItem(one: ArgItem | Files): ArgItem | Files = one match
+    case Files(folder, pattern) => Files(word(folder), pattern)
+    case arg: ArgItem           => item(arg)
 
   private def cond(c: Cond): Cond = c match
     case Cond.FileTest(flag, path)         => Cond.FileTest(flag, word(path))

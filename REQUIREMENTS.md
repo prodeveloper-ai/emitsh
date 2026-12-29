@@ -187,6 +187,11 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   `Var[Str]`), emitting `IFS= read -r var` by default to prevent backslash
   interpretation and whitespace stripping, with explicit opt-out for raw
   `read` semantics.
+- **FR-31 (Loops over Matching Files):** `for v in "$dir"/*.log` over the names
+  in one typed, always quoted folder that match a glob pattern of `FR-12`,
+  binding a `Var[Path]`. The body runs only for files that exist, so never for
+  the unmatched pattern itself, and an empty folder path must never read the
+  root folder.
 
 ### 4.2 Tier 1 - `Bash 3.2+` (`#!/usr/bin/env bash`)
 

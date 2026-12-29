@@ -26,6 +26,27 @@ class ControlFlowTypesSuite extends AnyFunSuite, CompileChecks:
     )
     refuses("""val c: Cond = isDir(file) && isDir(file) !== "a"""")("Put the comparison in parentheses")
 
+  test("FR-31: a loop over files takes a path and a pattern, and gives its variable the type of a path"):
+    accepts("Target.Posix2017.script { forEachFile(\"f\", file, glob(\"*.log\")) { f => val p: Var[Path] = f } }")
+    accepts("Target.Posix2017.script { forEachFile(\"f\", file, glob(\"*\"), Redirect.stdoutTo(file)) { f => () } }")
+    refuses("Target.Posix2017.script { forEachFile(\"f\", file, glob(\"*.log\")) { f => val n: Var[Num] = f } }")(
+      "Required: emitsh.Var[emitsh.Num]"
+    )
+    refuses("Target.Posix2017.script { forEachFile(\"f\", \"/tmp\", glob(\"*.log\")) { f => () } }")(
+      "Found: (\"/tmp\" : String)"
+    )
+    refuses("Target.Posix2017.script { forEachFile(\"f\", text, glob(\"*.log\")) { f => () } }")(
+      "Required: emitsh.Expr[emitsh.Path]"
+    )
+    refuses("Target.Posix2017.script { forEachFile(\"f\", capture(printsText), glob(\"*.log\")) { f => () } }")(
+      "capture"
+    )
+    refuses("Target.Posix2017.script { forEachFile(\"f\", file, \"*.log\") { f => () } }")("Required: emitsh.Pattern")
+    refuses("Target.Posix2017.script { forEachFile(\"a b\", file, glob(\"*\")) { f => () } }")(
+      "\"a b\" is not a valid shell variable name"
+    )
+    refuses("forEachFile(\"f\", file, glob(\"*\")) { f => () }")("block")
+
   test("SR-8: a comparison of order takes numbers, and === of numbers compares numbers"):
     accepts("val c: Cond = numberVar < 5 && 5 >= numberVar && argCount === numberVar")
     refuses("val c: Cond = textVar < 5")("emitsh.Var[emitsh.Str]")
@@ -137,6 +158,8 @@ class ControlFlowTypesSuite extends AnyFunSuite, CompileChecks:
       loopWhile(textVar === "a")(bashOp(silent))
       loopUntil(textVar === "a")(mktempOp(silent))
       forEach("i", 1)(i => bashOp(silent))
+      forEachFile("f", file, glob("*"))(f => bashOp(silent))
+      forEachFile("g", file, glob("*"))(g => mktempOp(silent))
       whileRead("a")(l => bashOp(silent))
       whileReadRaw("b")(l => mktempOp(silent))
       matchOn(textVar)(caseOf(lit("a"))(bashOp(silent)))
@@ -153,6 +176,12 @@ class ControlFlowTypesSuite extends AnyFunSuite, CompileChecks:
     refuses("Target.Posix2017.script { loopWhile(textVar === \"a\")(bashOp(silent)) }")("requires target emitsh.Bash32")
     refuses("Target.Posix2017.script { loopUntil(textVar === \"a\")(bashOp(silent)) }")("requires target emitsh.Bash32")
     refuses("Target.Posix2017.script { forEach(\"i\", 1)(i => mktempOp(silent)) }")("with capabilities emitsh.Mktemp")
+    refuses("Target.Posix2017.script { forEachFile(\"f\", file, glob(\"*\"))(f => mktempOp(silent)) }")(
+      "with capabilities emitsh.Mktemp"
+    )
+    refuses("Target.Posix2017.script { forEachFile(\"f\", file, glob(\"*\"))(f => bashOp(silent)) }")(
+      "requires target emitsh.Bash32"
+    )
     refuses("Target.Posix2017.script { whileRead(\"l\")(l => bashOp(silent)) }")("requires target emitsh.Bash32")
     refuses("Target.Posix2017.script { matchOn(textVar)(caseOf(lit(\"a\"))(bashOp(silent))) }")(
       "requires target emitsh.Bash32"

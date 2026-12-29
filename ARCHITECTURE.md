@@ -197,7 +197,7 @@ Because `Builder[+T, +C]` is covariant:
 
 > **Critical Scala 3.3 LTS Inference Rule for Block Combinators:**
 > Any combinator that opens a child block (`when`, `loopWhile`, `forEach`,
-> `subshell`, `group`, `matchOn`, `onTrap`) **must place `(using b: Builder[T, C])`
+> `forEachFile`, `subshell`, `group`, `matchOn`, `onTrap`) **must place `(using b: Builder[T, C])`
 > in a parameter list *before* `(body: Builder[T, C] ?=> Unit)`**:
 >
 > ```scala
@@ -517,6 +517,8 @@ enum ArgItem:
   case AllPositional                                          // "$@" (FR-2)
   case AllArray(name: String, ownerScopeId: ScopeId)          // ${arr[@]+"${arr[@]}"} (FR-18)
 
+final case class Files(folder: Word, pattern: CasePattern)    // "${dir:?}"/*.log, the only item of its ForIn (FR-31)
+
 enum Fd:
   case Stdin, Stdout, Stderr
   case Custom(num: Int)                                       // 0..9
@@ -593,7 +595,7 @@ enum Stmt:
   case If(branches: List[(Cond, List[Stmt])], elseBody: List[Stmt], redirects: List[Redirect])
   case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
   case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
-  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isNumber: Boolean)
+  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem | Files], body: List[Stmt], redirects: List[Redirect], isNumber: Boolean)
   case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
   case Subshell(body: List[Stmt], redirects: List[Redirect])
   case Group(body: List[Stmt], redirects: List[Redirect])
@@ -908,8 +910,8 @@ type would report the overloads in place of the reason.
   Conversions that never compile explain a `Boolean` and an `AndOr` in the place
   of a `Cond`. Scala reads `!==` as an assignment operator, after `&&` and `||`,
   so beside them it needs parentheses; without them the types never fit.
-- **Control flow, compound redirects & env (`FR-8`, `FR-10`–`FR-16`, `FR-20`):**
-  `when(...).elif(...).otherwise(...)`, `loopWhile`, `loopUntil`, `forEach`,
+- **Control flow, compound redirects & env (`FR-8`, `FR-10`–`FR-16`, `FR-20`, `FR-31`):**
+  `when(...).elif(...).otherwise(...)`, `loopWhile`, `loopUntil`, `forEach`, `forEachFile`,
   `matchOn(x)(caseOf(glob("-*"), lit("*")) { ... })` (raw tuples are forbidden
   because a context-function body inside a Scala tuple literal evaluates eagerly
   in the enclosing block and silently emits empty arms), `subshell`, `group`,
@@ -930,6 +932,16 @@ type would report the overloads in place of the reason.
   because the shell opens that input again at every turn; `loopUntil` may wait
   for a file that way. `Redirect` holds the
   constructors of `RedirectSpec`.
+- **Loops over files (`FR-31`):** `forEachFile("file", dir, glob("*.log")) { file => ... }`
+  gives a `Var[Path]`. It builds a `ForIn` whose one item is a `Files`, so every check
+  and pass that knows a loop knows this one, and a `Files` cannot stand among the
+  arguments of a command, where nothing would leave out an unmatched pattern. The
+  constructor throws for a pattern with a slash or without a wildcard. With an empty
+  folder, `""/*` would be the files of `/`. So a folder that starts with a variable or an
+  argument becomes `${dir:?}` there, an `OrFail` that the later stages know, a default is
+  treated in the same way, and a start whose emptiness no shell can be asked about (a
+  capture, an array element, a `RawExpr`) throws. A run of `*` in the pattern becomes one,
+  because Bash goes into subfolders for `**` when `globstar` is on.
 - **Here-documents (`FR-9`):** the constructors refuse what `bash 3.2.57` reads
   differently from the other shells, and advise a variable, whose value no shell
   looks into: `U+0001` in the text of an expanded one, a double quote in a default
@@ -964,7 +976,7 @@ macro having run. No consumer can therefore use a value and forget the check.
 
 | Macro | Call Sites | Compile-Time Rule Enforced | Req ID |
 | :--- | :--- | :--- | :--- |
-| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `defineRead*`, `defineLastStatus` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
+| `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `forEachFile`, `defineRead*`, `defineLastStatus` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
 | `IdentMacro.checkEnvVarName` | `envVar` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`. Read-only shell variables stay readable. | `SR-4`, `SR-5` |
 | `IdentMacro.checkCommandEnvName` | `withEnv` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects only what `NAME=value cmd` cannot do in every shell of the targets: the six read-only names above, on which Bash fails, and `_`, `BASH_ARGC`, `BASH_ARGV`, `BASH_LINENO`, `BASH_SOURCE`, `FUNCNAME`, and `GROUPS`, whose value Bash does not pass to the command. `PWD`, `IFS`, `RANDOM`, and the like are legal, because the value is for the command and not for the script. | `SR-5`, `FR-6` |
 | `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`, and `coproc`, reserved since Bash 4.0), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), Bash declaration builtins (`local`, `declare`, `typeset`), and `source`, which `bash --posix` runs instead of a function. Rejects `emitsh` and `emitsh_*`, whose hygienic locals (`_${fnName}_${varName}`) would start with `_emitsh_`. Rejects every command that `emitsh` writes into scripts (`cd`, `printf`, `pwd`, `mktemp`, and the rest of `ast.OwnCommand`), because the function would run in its place; the DSL and the renderer take the names of commands from that `enum` only. The name is judged without its `Namespace`. Rejects `command_not_found_handle`, which Bash 4.0+ calls for every command that it does not find; Stage 3 checks it again with the `Namespace`. | `SR-5` |
@@ -1306,6 +1318,18 @@ Stage 3 walks the full linked & transformed AST and checks:
    - A unit that spreads an array and changes `IFS` is refused by the same code:
      with an empty `IFS`, Bash 3.2 to 4.3 join all elements of `${a[@]+"${a[@]}"}`
      into one word, and `"${a[@]}"` alone fails there for an empty array.
+   - A unit with a `Files` loop that changes `IFS` or runs `set -f` is refused by the
+     same code, because the loop would find nothing and say nothing: `set -f` turns
+     patterns off, and Bash 3.2 loses a wildcard that is also a character of `IFS`. So
+     is an option of `set` or `shopt -o` that only the running script knows. The checks
+     about `Files` are in `compiler/FileLoops.scala`.
+   - A `cd` in the body of a `Files` loop is refused (`InvalidControlFlow`) unless the
+     folder is known to be absolute: the relative paths of the next files would lead
+     nowhere, and `[ -e ]` would leave them out in silence. `Runs.shells` leaves out what
+     runs in a copy of the shell, and calls are followed. A folder is absolute if it is
+     written so, or is a variable whose every value is so: a text, `pwd`, `cd ... && pwd`,
+     a `TempDir`, or the variable of a loop over such paths. Foreign code counts only
+     as far as its text shows a `cd`, because many loops call an old function that has none.
 8. **Cross-scope `Var` / `ArrayVar` leakage (`SR-3`):** explicitly designated as
    a Stage 3 static verification check (`REQUIREMENTS.md` Section 3), run on
    pre-DCE statements so dead assignments cannot hide leaks. Verifies that the
@@ -1330,7 +1354,8 @@ Stage 3 walks the full linked & transformed AST and checks:
       does more than give a value (a capture, an assignment by default, a division,
       or a parameter that `set -u` may stop at); if it is the last of its list or
       stands before a `SaveLastStatus`, a bare `exit` or `return`, or a group,
-      subshell, match, or `for` that starts with one, because it sets `$?`; if its name has no
+      subshell, match, or `for` that starts with one (but no `for` over `Files`, whose test
+      of the file comes first), because it sets `$?`; if its name has no
       small letter or ends in `_proxy`, because programs know such names; or if its
       name occurs in a text of the script. With `eval`, `.`, `source`, `trap`, or
       `set` in the script, a `Source`, `RawSh`, `RawExpr`, or `CallExternFn`, all stay.
@@ -1579,6 +1604,15 @@ Key Stage 4 rendering invariants (`CR-6`):
   or argument it renders `case $file in */*) . "$file" ;; *) . "./${file:?}" ;; esac`,
   because a name without a slash would be looked for in `PATH`, and an empty one
   ends only some shells.
+- **Loops over Files (`FR-31`):** The body of a `ForIn` over `Files` starts with
+  `[ -e "$file" ] || [ -L "$file" ] || continue`. Without a match every shell hands over
+  the pattern, which names no file; `-L` keeps a link that leads nowhere. That is not
+  enough for a pattern with a set: a file can be called `[ab]`, which `[ab]` does not
+  match. So `case ${file##*/} in [ab]) ;; *) continue ;; esac` stands before it: in every
+  shell of `VR-4`, `case` and the search for files agree, also about names that are not
+  UTF-8. Patterns that start with a dot leave out `.` and `..`
+  there, which every shell but the newest Bash finds. As a side effect `$?` is always 0
+  at the start of the body.
 - **Empty Block Guard:** Empty `then`, `else`, `do`, `case`, or function bodies
   emit `:` (`CR-6`).
 - **Portability Header, Pre-Flight Guards & Library Isolation (`PR-2`, `CR-5`,
@@ -1715,8 +1749,8 @@ reason each negative snippet asserts a diagnostic substring.
 
 `ci/run-matrix.sh` runs the suites in the pinned containers of `ci/shells.tsv`, with
 supplementary `shellcheck`. The GitHub workflow runs the same script for every pull
-request and every push to `main`, and has a job for the Bash of macOS; until that job
-has passed, the macOS legs below are open. The machine of that job is a throwaway one,
+request and every push to `main`, and has a job for the Bash of macOS. The
+machine of that job is a throwaway one,
 so the tests that could remove a wrong folder run there without a container:
 
 | Target Tier | Pinned CI Shells (Primary Oracle) | Secondary Hygiene |
@@ -1770,7 +1804,7 @@ so the tests that could remove a wrong folder run there without a container:
 | **`PR-6`** (No hidden runtime shims) | Compiler design & `docs/refusals.md` | `scalac` refusal + Stage 3 loop/multi-call POSIX `mktempDir` check (`RepeatedPosixTempDir`) |
 | **`SR-1`–`SR-4`, `SR-6`–`SR-8`, `SR-11`** (Types, variance, spreads) | `emitsh.types.*`, `SingleCmd`, `Pipeline`, `AndOr`, Stage 3 scope/local checks | `scalac` types + Stage 3 (`DuplicateLocalVar`, `CrossScopeVarLeak`) |
 | **`SR-5`, `SR-9`, `AR-6`** (Identifiers, literals, `typedLit`) | `emitsh.macros.*` (`opaque` tokens) + Stage 3 (`InvalidExitCode`, `DivisionByZero`, `HeredocCollision`) | `scalac` leaf validator macros + Stage 3 |
-| **`SR-10`, `FR-1`–`FR-16`, `FR-30`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + `parseNum` + Stage 3 (`ReadInPipeline`, `NonTerminatingFallback`, `UncheckedNumRead`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
+| **`SR-10`, `FR-1`–`FR-16`, `FR-30`, `FR-31`** (Tier 0 POSIX.1-2017) | `emitsh.ast.*`, `emitsh.dsl.*`, Stage 4 `Render` | Construction + `parseNum` + Stage 3 (`ReadInPipeline`, `NonTerminatingFallback`, `UncheckedNumRead`) + `VR-4` (`dash`, `busybox`) + `VR-6` |
 | **`FR-17`–`FR-22`** (Tier 1 Bash 3.2+) | `emitsh.bash32.*`, Stage 2 split-`local`, Stage 4 `Render` | `scalac` (`Builder[Bash32, Capability]`) + Stage 3 (`TargetBoundaryViolation`) + `VR-4` (`bash 3.2.57`) |
 | **`FR-23`–`FR-27`** (Tier 2 Bash 4.4+, staged v1.1) | Section 9 evolution path (`Target.Bash44` + AST enum cases) | Staged for v1.1 (`bash:4.4` CI leg) |
 | **`FR-28`–`FR-29`, `AR-8`** (`mktemp`, capabilities, traps) | `Caps.mktemp`, `CapEntry`, `TempDir`, Stage 2/4 | `scalac` (`Mktemp` cap) + Stage 2/3 + `VR-6` (`$TMPDIR`) |

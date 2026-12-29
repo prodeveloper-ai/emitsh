@@ -42,6 +42,18 @@ class InteropLimitsSuite extends AnyFunSuite:
           UncheckedNumRead
         )()
         accepted { val n = define("n", 1); loopWhile(yes) { change; n := 0; sh(echo(n + 1)) } }
+        refused(
+          { val n = define("n", 1); forEachFile("f", path("/"), glob("*")) { _ => change; n := 0 }; sh(echo(n + 1)) },
+          UncheckedNumRead
+        )()
+        refused(
+          { val n = define("n", 1); forEachFile("f", path("/"), glob("*")) { _ => sh(echo(n + 1)); change } },
+          UncheckedNumRead
+        )()
+        refused(
+          { val n = define("n", 1); change; forEachFile("f", path("/") / n, glob("*"))(_ => ()) },
+          UncheckedNumRead
+        )()
         accepted { val n = define("n", 1); loopWhile(yes)(change); n := 0; sh(echo(n + 1)) }
         accepted { val n = define("n", 1); loopWhile(yes) { subshell()(change); n := 0 }; sh(echo(n + 1)) }
 

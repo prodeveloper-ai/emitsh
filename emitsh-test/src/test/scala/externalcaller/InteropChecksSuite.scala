@@ -42,6 +42,8 @@ class InteropChecksSuite extends AnyFunSuite:
     "\"legacy\""    -> group()(sh(legacy())),
     "\"legacy\""    -> loopUntil(succeeds(legacy()))(sh(trueCmd)),
     "\"legacy\""    -> forEach("item", "a")(_ => sh(legacy())),
+    "\"legacy\""    -> forEachFile("file", path("/"), glob("*"))(_ => sh(legacy())),
+    "unsafeRawExpr" -> forEachFile("file", path("/") / unsafeRawExpr[Str]("${n:=x}"), glob("*"))(_ => ()),
     "\"legacy\""    -> matchOn(outside)(caseOf(glob("*"))(sh(legacy()))),
     "\"legacy\""    -> define("text", capture(pwd()) orElse sh(legacy())),
     "unsafeRawExpr" -> sh(echo(unsafeRawExpr[Str]("${n:=x}"))),
@@ -123,6 +125,7 @@ class InteropChecksSuite extends AnyFunSuite:
     for change <- List[Var[Num] => Body](
         n => loopWhile(yes)(n := 0),
         n => forEach("i", "a")(_ => n := 0),
+        n => forEachFile("f", path("/"), glob("*"))(_ => n := 0),
         n => when(yes)(n := 0),
         n => when(yes)(sh(trueCmd)).otherwise(n := 0),
         n => matchOn(outside)(caseOf(glob("a"))(n := 0)),

@@ -299,6 +299,7 @@ class TrapChecksSuite extends AnyFunSuite:
       loopWhile(yes)(temp),
       loopUntil(yes)(temp),
       forEach("i", "a", "b")(_ => temp),
+      forEachFile("f", path("/"), glob("*"))(_ => temp),
       loopWhile(yes)(when(yes)(temp)),
       whileRead("line")(_ => temp),
       onTrap(Signal.QUIT)(temp),

@@ -92,6 +92,14 @@ object BashGoldens:
     val all   = define("all", capture(shown()).unsafeLastStatus)
     run(echo(first, all, capture(cmd("date") | cmd("cat")).unsafeInline))
 
+  private val newest = B.shFn1[Path, Str]("newest") { dir =>
+    val last = define("last", "")
+    forEachFile("file", dir, glob("*.log"))(file => last := file)
+    run(echo(last))
+  }
+
+  def filesInFunction = B.script(run(newest(path("logs"))))
+
   private val head = "#!/usr/bin/env bash\n# emitsh: target=bash-3.2+\nset -euo pipefail\n"
 
   private def bash(name: String, script: () => Script[?, ?], shell: String, first: String = head): Goldens.Golden =
@@ -160,6 +168,24 @@ object BashGoldens:
         |while [[ $name != ? ]]; do
         |  name=${name#?}
         |done
+        |"""
+    ),
+    bash(
+      "a loop over files in a function",
+      () => filesInFunction,
+      """
+        |newest() {
+        |  local last
+        |  last=''
+        |  local file
+        |  for file in "${1:?}"/*.log; do
+        |    [ -e "$file" ] || [ -L "$file" ] || continue
+        |    last=$file
+        |  done
+        |  printf '%s\n' "$last"
+        |}
+        |
+        |newest logs
         |"""
     ),
     bash(

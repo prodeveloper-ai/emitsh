@@ -20,7 +20,8 @@ export emitsh.dsl.{
 }
 export emitsh.dsl.{===, !==, <, <=, >, >=}
 export emitsh.dsl.{
-  when, WhenBranch, loopWhile, loopUntil, forEach, breakLoop, continueLoop, matchOn, caseOf, CaseBranch, glob, lit
+  when, WhenBranch, loopWhile, loopUntil, forEach, forEachFile, breakLoop, continueLoop, matchOn, caseOf, CaseBranch,
+  glob, lit
 }
 export emitsh.dsl.{subshell, group, background, waitFor, shift, setArgs}
 export emitsh.dsl.{Redirect, execRedirects, hereDocLiteral, hereDocExpanded}

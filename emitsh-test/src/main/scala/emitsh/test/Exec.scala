@@ -26,6 +26,9 @@ private[test] object Exec:
     synchronized(Files.write(file, text.getBytes(UTF_8)))
     Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwxr-xr-x"))
 
+  /** Every process of this library starts here, for the sake of [[writeProgram]]. */
+  def start(builder: ProcessBuilder): Process = synchronized(builder.start())
+
   /** `inOwnGroup` gives the command a process group of its own, if there is a way to do so. `during` gets the process while it runs. */
   def run(
       command: List[String],
@@ -47,7 +50,7 @@ private[test] object Exec:
       (env ++ (if leads.isDefined then OwnGroup.env else Map.empty)).foreach((name, value) =>
         builder.environment().put(name, value)
       )
-      val process = synchronized(builder.start())
+      val process = start(builder)
       // What the command has started would go on without it, and write into a folder that is about to be deleted.
       def end(): Unit =
         val all = process.toHandle :: process.descendants.iterator.asScala.toList

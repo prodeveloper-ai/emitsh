@@ -62,6 +62,11 @@ class ChecksSuite extends AnyFunSuite:
       InvalidControlFlow
     )("breakLoop(2)", "there is one loop around it", "from 1 to 1")
     refused(forEach("i", 1)(_ => loopUntil(yes)(continueLoop(3))), InvalidControlFlow)("there are 2 loops around it")
+    refused(
+      forEachFile("f", path("/"), glob("*"))(_ => breakLoop(2)),
+      InvalidControlFlow
+    )("there is one loop around it")
+    accepted(forEachFile("f", path("/"), glob("*"))(_ => loopWhile(yes)(continueLoop(2))))
     refused(loopWhile(yes)(breakLoop(0)), InvalidControlFlow)("breakLoop(0)")
     refused(loopWhile(yes)(continueLoop(-1)), InvalidControlFlow)()
     refused(loopWhile(yes)(subshell()(breakLoop())), InvalidControlFlow)("a subshell cannot leave a loop outside of it")
@@ -95,6 +100,14 @@ class ChecksSuite extends AnyFunSuite:
     refused(leaking(keep => loopWhile(yes)(keep(define("n", 1)))), CrossScopeVarLeak)()
     refused(leaking(keep => loopUntil(yes)(keep(define("n", 1)))), CrossScopeVarLeak)()
     refused(leaking(keep => forEach("i", 1, 2)(i => keep(i))), CrossScopeVarLeak)("\"i\" is defined")
+    refused(
+      {
+        var kept: Option[Var[Path]] = None
+        forEachFile("f", path("/"), glob("*"))(f => kept = Some(f))
+        sh(echo(kept.get))
+      },
+      CrossScopeVarLeak
+    )("\"f\" is defined in a block that has ended")
     refused(leaking(keep => matchOn(outside)(caseOf(glob("*"))(keep(define("n", 1))))), CrossScopeVarLeak)()
     refused(leaking(keep => subshell()(keep(define("n", 1)))), CrossScopeVarLeak)()
     refused(leaking(keep => group()(keep(define("n", 1)))), CrossScopeVarLeak)()
@@ -161,26 +174,28 @@ class ChecksSuite extends AnyFunSuite:
       "a redirection of loopUntil" -> (n => loopUntil(yes, Redirect.stdoutTo(file(n)))(breakLoop())),
       "forEach"                    -> (n => forEach("i", 1, n)(_ => ())),
       "a redirection of forEach"   -> (n => forEach("i", 1, Redirect.stdoutTo(file(n)))(_ => ())),
-      "matchOn"                    -> (n => matchOn(n)(caseOf(lit("a"))(()))),
-      "a redirection of matchOn"   -> (n => matchOn(outside, Redirect.stdoutTo(file(n)))(caseOf(lit("a"))(()))),
-      "a redirection of subshell"  -> (n => subshell(Redirect.stdoutTo(file(n)))(())),
-      "a redirection of group"     -> (n => group(Redirect.stdoutTo(file(n)))(())),
-      "execRedirects"              -> (n => execRedirects(Redirect.stdoutTo(file(n)))),
-      "background"                 -> (n => { background("job", echo(n)); () }),
-      "waitFor"                    -> (n => waitFor(n)),
-      "the second of waitFor"      -> (n => { val job = background("job", trueCmd); waitFor(job, n) }),
-      "shift"                      -> (n => shift(n)),
-      "setArgs"                    -> (n => setArgs("a", n)),
-      "exit"                       -> (n => when(yes)(exit(n))),
-      "a file test"                -> (n => when(isDir(file(n)))(())),
-      "a test of a text"           -> (n => when(isEmpty(n))(())),
-      "the left of ==="            -> (n => when(str"$n" === outside)(())),
-      "the right of ==="           -> (n => when(outside === n)(())),
-      "the right of <"             -> (n => when(1 < n)(())),
-      "succeeds"                   -> (n => when(succeeds(echo(n)))(())),
-      "! of a condition"           -> (n => when(!(n > 1))(())),
-      "the left of a condition"    -> (n => when(n > 1 && yes)(())),
-      "the right of a condition"   -> (n => when(yes || n > 1)(())),
+      "forEachFile"                -> (n => forEachFile("i", file(n), glob("*"))(_ => ())),
+      "a redirection of files"    -> (n => forEachFile("i", path("/"), glob("*"), Redirect.stdoutTo(file(n)))(_ => ())),
+      "matchOn"                   -> (n => matchOn(n)(caseOf(lit("a"))(()))),
+      "a redirection of matchOn"  -> (n => matchOn(outside, Redirect.stdoutTo(file(n)))(caseOf(lit("a"))(()))),
+      "a redirection of subshell" -> (n => subshell(Redirect.stdoutTo(file(n)))(())),
+      "a redirection of group"    -> (n => group(Redirect.stdoutTo(file(n)))(())),
+      "execRedirects"             -> (n => execRedirects(Redirect.stdoutTo(file(n)))),
+      "background"                -> (n => { background("job", echo(n)); () }),
+      "waitFor"                   -> (n => waitFor(n)),
+      "the second of waitFor"     -> (n => { val job = background("job", trueCmd); waitFor(job, n) }),
+      "shift"                     -> (n => shift(n)),
+      "setArgs"                   -> (n => setArgs("a", n)),
+      "exit"                      -> (n => when(yes)(exit(n))),
+      "a file test"               -> (n => when(isDir(file(n)))(())),
+      "a test of a text"          -> (n => when(isEmpty(n))(())),
+      "the left of ==="           -> (n => when(str"$n" === outside)(())),
+      "the right of ==="          -> (n => when(outside === n)(())),
+      "the right of <"            -> (n => when(1 < n)(())),
+      "succeeds"                  -> (n => when(succeeds(echo(n)))(())),
+      "! of a condition"          -> (n => when(!(n > 1))(())),
+      "the left of a condition"   -> (n => when(n > 1 && yes)(())),
+      "the right of a condition"  -> (n => when(yes || n > 1)(())),
     ) ::: everyBody.map((name, body) => s"the body of $name" -> places(body))
 
   private def places(body: Body => Body): Var[Num] => Body = n => body(sh(echo(n)))
@@ -193,6 +208,7 @@ class ChecksSuite extends AnyFunSuite:
     "loopWhile"             -> (b => loopWhile(yes)(b)),
     "loopUntil"             -> (b => loopUntil(yes)(b)),
     "forEach"               -> (b => forEach("each", 1)(_ => b)),
+    "forEachFile"           -> (b => forEachFile("each_file", path("/"), glob("*"))(_ => b)),
     "matchOn"               -> (b => matchOn(outside)(caseOf(lit("a"))(()), caseOf(lit("b"))(b))),
     "subshell"              -> (b => subshell()(b)),
     "group"                 -> (b => group()(b)),
@@ -247,6 +263,8 @@ class ChecksSuite extends AnyFunSuite:
     refused(when(yes)(define("n", 1)).otherwise(define("n", 2)), DuplicateLocalVar)(twice)
     refused({ define("i", 1); forEach("i", 1)(_ => ()) }, DuplicateLocalVar)(twice)
     refused(forEach("i", 1)(_ => { define("i", 1); () }), DuplicateLocalVar)(twice)
+    refused({ define("f", 1); forEachFile("f", path("/"), glob("*"))(_ => ()) }, DuplicateLocalVar)(twice)
+    refused(forEachFile("f", path("/"), glob("*"))(_ => { define("f", 1); () }), DuplicateLocalVar)(twice)
     refused({ define("l", ""); whileRead("l")(_ => ()) }, DuplicateLocalVar)(twice)
     refused({ define("l", ""); val _ = defineRead("l") }, DuplicateLocalVar)(twice)
     refused({ define("job", 1); val _ = background("job", trueCmd) }, DuplicateLocalVar)(twice)
@@ -355,6 +373,8 @@ class ChecksSuite extends AnyFunSuite:
         loopUntil(yes, to)(()),
         forEach("i", eval)(_ => ()),
         forEach("i", 1, to)(_ => ()),
+        forEachFile("i", dir, glob("*"))(_ => ()),
+        forEachFile("i", path("/"), glob("*"), to)(_ => ()),
         matchOn(eval)(caseOf(lit("x"))(())),
         matchOn(outside, to)(caseOf(lit("x"))(())),
         subshell(to)(()),
