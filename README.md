@@ -8,6 +8,7 @@ A statically typed Scala 3 DSL that generates clean, portable, standalone shell 
 - [REQUIREMENTS.md](REQUIREMENTS.md): what version 1 must do
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it is built
 - [PLAN.md](PLAN.md): the milestones to version 1
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to build, test and propose a change
 
 ## An example
 

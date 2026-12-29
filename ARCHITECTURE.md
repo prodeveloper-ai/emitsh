@@ -1371,7 +1371,7 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
 - **Onboarding & Governance Docs (`NFR-3`, `NFR-5`):** `docs/onboarding.md`
   provides single-file `scala-cli` quickstarts with explicit target guidance
   (`POSIX.1-2017` for shared libraries and minimal containers; `Bash 3.2+` for
-  cross-platform standalone scripts), and `docs/contributing.md` documents scope
+  cross-platform standalone scripts), and `CONTRIBUTING.md` documents scope
   boundaries, progressive tutorials for humans and coding agents, and
   human-accountable review standards (`VISION.md`: "Candor and humility",
   "Envisioned Future", and "Scope").
