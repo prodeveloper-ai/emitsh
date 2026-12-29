@@ -40,7 +40,7 @@ final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
     /** The condition of this statement is being built. */
     case Asking(statement: String)
 
-  private var state   = State.Writing
+  private var state = State.Writing
   private val written = ListBuffer.empty[Ast.Stmt]
 
   private[emitsh] def emit(stmt: Ast.Stmt): Unit =
@@ -81,7 +81,7 @@ final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
     written.toList
 
   private def requireWriting(): Unit = state match
-    case State.Writing => ()
+    case State.Writing       => ()
     case State.InsideAnother =>
       throw IllegalStateException(
         "this statement is written inside another block than the one its Builder belongs to, and would run outside of " +

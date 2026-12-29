@@ -29,5 +29,5 @@ private[emitsh] def wordOf(arg: Arg): Ast.Word = arg match
   case number: Int   => Ast.Word.lit(number.toString)
 
 private[emitsh] def argItem(arg: WordArg): Ast.ArgItem = arg match
-  case spread: Spread[?]              => spread.item
+  case spread: Spread[?]             => spread.item
   case one: (Expr[?] | String | Int) => Ast.ArgItem.Single(wordOf(one))

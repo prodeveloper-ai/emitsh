@@ -35,9 +35,12 @@ inline def defineReadRaw(inline name: String)(using Builder[Posix2017, Capabilit
   checkedDefineRead(IdentMacro.checkVarName[Posix2017](name), rawMode = true)
 
 /** What [[defineRead]] expands to in the caller's code; only its check can make `name`. */
-def checkedDefineRead(name: Checked[IdentMacro.VarName, String], rawMode: Boolean)(using b: Builder[Posix2017, Capability]): Var[Str] =
+def checkedDefineRead(name: Checked[IdentMacro.VarName, String], rawMode: Boolean)(using
+    b: Builder[Posix2017, Capability]
+): Var[Str] =
   val variable = empty(name)
-  val isLine   = Pipeline.Cmd(Nil, Word.lit("["), List(Word.lit("-n"), variable.word, Word.lit("]")).map(ArgItem.Single(_)), Nil)
+  val isLine   =
+    Pipeline.Cmd(Nil, Word.lit("["), List(Word.lit("-n"), variable.word, Word.lit("]")).map(ArgItem.Single(_)), Nil)
   b.emit(Stmt.Run(AndOr.Or(read(variable, rawMode).ast, AndOr.Single(isLine))))
   variable
 

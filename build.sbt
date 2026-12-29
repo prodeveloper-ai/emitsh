@@ -4,37 +4,38 @@ val scalaCurrent = "3.9.0"
 
 ThisBuild / scalaVersion       := scalaLts
 ThisBuild / crossScalaVersions := Seq(scalaLts, scalaCurrent)
-ThisBuild / organization     := "ai.prodeveloper"
-ThisBuild / organizationName := "Pawel Panasewicz"
-ThisBuild / startYear        := Some(2026)
-ThisBuild / licenses         := List("Apache-2.0" -> uri("https://www.apache.org/licenses/LICENSE-2.0"))
-ThisBuild / version      := "0.1.0-SNAPSHOT"
+ThisBuild / organization       := "ai.prodeveloper"
+ThisBuild / organizationName   := "Pawel Panasewicz"
+ThisBuild / startYear          := Some(2026)
+ThisBuild / licenses           := List("Apache-2.0" -> uri("https://www.apache.org/licenses/LICENSE-2.0"))
 ThisBuild / scalacOptions ++= Seq("-deprecation", "-feature", "-Wunused:all")
+
+// sbt-dynver takes the version from the last tag such as v0.1.0. Tags without that form, such as m1, are no versions. Any
+// other commit gives a snapshot: 0.1.0+3-1a2b3c4d-SNAPSHOT, or 0.0.0+3-1a2b3c4d-SNAPSHOT before the first release.
+ThisBuild / dynverSonatypeSnapshots := true
+
+val scalatest = "org.scalatest" %% "scalatest" % "3.2.20" % Test
 
 /** The AST, the DSL and the compiler. The Scala standard library is its only dependency (NFR-1). */
 lazy val emitshCore = (project in file("emitsh-core"))
-  .settings(name := "emitsh-core", Compile / scalacOptions += "-Werror")
-
-/** Test helpers for core and for downstream users. It brings no test framework with it. */
-lazy val emitshTest = (project in file("emitsh-test"))
-  .dependsOn(emitshCore)
-  .settings(name := "emitsh-test", Compile / scalacOptions += "-Werror")
-
-/** Core's own suites. They use emitsh-test, which depends on core, so they cannot live inside core:
-  * sbt refuses the cycle.
-  */
-lazy val emitshCoreTests = (project in file("emitsh-core-tests"))
-  .dependsOn(emitshCore, emitshTest)
   .settings(
-    name           := "emitsh-core-tests",
-    publish / skip := true,
-    Test / scalacOptions += "-Werror",
+    name := "emitsh-core",
+    scalacOptions += "-Werror",
     libraryDependencies ++= Seq(
-      "org.scalatest" %% "scalatest" % "3.2.20" % Test,
+      scalatest,
       // The real compiler, for errors that only its later phases report (VR-1).
       "org.scala-lang" %% "scala3-compiler" % scalaVersion.value % Test,
     ),
   )
+
+/** Test helpers for core and for downstream users. It brings no test framework with it.
+  *
+  * Its suites are also those of core that need the helpers, to check errors or to run scripts: sbt refuses a dependency
+  * of core's tests on this module, because this module depends on core.
+  */
+lazy val emitshTest = (project in file("emitsh-test"))
+  .dependsOn(emitshCore % "compile->compile;test->test")
+  .settings(name := "emitsh-test", scalacOptions += "-Werror", libraryDependencies += scalatest)
 
 /** Benchmark 1. Its script is committed beside its source, for people to read, and a test compares the two. */
 lazy val benchmarkLauncher = (project in file("examples/benchmark-launcher"))
@@ -43,10 +44,15 @@ lazy val benchmarkLauncher = (project in file("examples/benchmark-launcher"))
     name           := "benchmark-launcher",
     publish / skip := true,
     scalacOptions += "-Werror",
-    libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.20" % Test,
+    libraryDependencies += scalatest,
     Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
   )
 
 lazy val root = (project in file("."))
-  .aggregate(emitshCore, emitshTest, emitshCoreTests, benchmarkLauncher)
-  .settings(name := "emitsh", publish / skip := true)
+  .aggregate(emitshCore, emitshTest, benchmarkLauncher)
+  .settings(
+    name           := "emitsh",
+    publish / skip := true,
+    // It belongs to no project, because scala-cli runs it, and is formatted with this one.
+    Compile / scalafmt / unmanagedSources += baseDirectory.value / "examples/single-file/Greet.scala",
+  )

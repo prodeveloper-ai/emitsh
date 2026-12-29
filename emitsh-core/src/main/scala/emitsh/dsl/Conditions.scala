@@ -62,11 +62,12 @@ extension (left: Expr[Num])
   def >=(right: NumArg): Cond                                = compare(left, NumOp.Ge, right)
 
 extension (left: Int)
-  @targetName("intEqual") def ===(right: Expr[Num]): Cond    = compare(left, NumOp.Eq, right)
-  @targetName("intNotEqual") def !==(right: Expr[Num]): Cond = compare(left, NumOp.Ne, right)
-  @targetName("intLess") def <(right: Expr[Num]): Cond       = compare(left, NumOp.Lt, right)
-  @targetName("intLessEqual") def <=(right: Expr[Num]): Cond = compare(left, NumOp.Le, right)
-  @targetName("intGreater") def >(right: Expr[Num]): Cond    = compare(left, NumOp.Gt, right)
+  @targetName("intEqual") def ===(right: Expr[Num]): Cond       = compare(left, NumOp.Eq, right)
+  @targetName("intNotEqual") def !==(right: Expr[Num]): Cond    = compare(left, NumOp.Ne, right)
+  @targetName("intLess") def <(right: Expr[Num]): Cond          = compare(left, NumOp.Lt, right)
+  @targetName("intLessEqual") def <=(right: Expr[Num]): Cond    = compare(left, NumOp.Le, right)
+  @targetName("intGreater") def >(right: Expr[Num]): Cond       = compare(left, NumOp.Gt, right)
   @targetName("intGreaterEqual") def >=(right: Expr[Num]): Cond = compare(left, NumOp.Ge, right)
 
-private def compare(left: NumArg, op: NumOp, right: NumArg): Cond = new Cond(Ast.Cond.NumCmp(wordOf(left), op, wordOf(right)))
+private def compare(left: NumArg, op: NumOp, right: NumArg): Cond =
+  new Cond(Ast.Cond.NumCmp(wordOf(left), op, wordOf(right)))

@@ -79,17 +79,17 @@ sealed trait Items[-V, A <: Str]:
 sealed trait ItemsOfText:
   given anyText: Items[WordArg | RedirectSpec, Str] with
     private[emitsh] def itemOf(value: WordArg | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
-      case redirect: RedirectSpec                          => redirect.node
+      case redirect: RedirectSpec                     => redirect.node
       case word: (Expr[?] | String | Int | Spread[?]) => argItem(word)
 
 sealed trait ItemsOfNumbers extends ItemsOfText:
   given anyNumber: Items[NumArg | RedirectSpec, Num] with
     private[emitsh] def itemOf(value: NumArg | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
-      case redirect: RedirectSpec   => redirect.node
+      case redirect: RedirectSpec  => redirect.node
       case number: (Expr[?] | Int) => argItem(number)
 
 object Items extends ItemsOfNumbers:
   given expression[A <: Str]: Items[Expr[A] | Spread[A] | RedirectSpec, A] with
     private[emitsh] def itemOf(value: Expr[A] | Spread[A] | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
-      case redirect: RedirectSpec         => redirect.node
+      case redirect: RedirectSpec      => redirect.node
       case word: (Expr[?] | Spread[?]) => argItem(word)

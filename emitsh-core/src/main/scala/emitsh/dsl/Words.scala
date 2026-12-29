@@ -63,7 +63,9 @@ inline def arg[A <: Str](index: Int): PositionalParam[A] = checkedArg(TypeMacro.
 def checkedArg[A <: Str](claim: Checked[TypeMacro.Readable[A], String], index: Int): PositionalParam[A] =
   claim.proven
   if index < 1 then
-    throw IllegalArgumentException(s"there is no argument $index: arguments are counted from 1. For the path of the script use scriptPath.")
+    throw IllegalArgumentException(
+      s"there is no argument $index: arguments are counted from 1. For the path of the script use scriptPath."
+    )
   new PositionalParam(index)
 
 /** A variable that the script takes from its environment, with the type the author expects (SR-4). The type is a
@@ -71,7 +73,9 @@ def checkedArg[A <: Str](claim: Checked[TypeMacro.Readable[A], String], index: I
   */
 inline def envVar[A <: Str](inline name: String)(using
     // An EnvVar is invariant, so without this the compiler would take a type that was left out for Str.
-    @implicitNotFound("envVar needs the type of the variable: write envVar[Str](\"NAME\") for any text, or a more exact type such as envVar[Path](\"HOME\").")
+    @implicitNotFound(
+      "envVar needs the type of the variable: write envVar[Str](\"NAME\") for any text, or a more exact type such as envVar[Path](\"HOME\")."
+    )
     stated: NotGiven[A =:= Nothing]
 ): EnvVar[A] =
   checkedEnvVar(TypeMacro.checkReadable[A]("envVar"), IdentMacro.checkEnvVarName(name))
@@ -132,9 +136,9 @@ extension (left: Expr[Num])
   inline def %(inline right: NumArg): Expr[Num] = checkedDivision(left, "%", LiteralMacro.checkDivisor(right))
 
 extension (left: Int)
-  @targetName("plus") def +(right: Expr[Num]): Expr[Num]    = arithmetic(left, "+", right)
-  @targetName("minus") def -(right: Expr[Num]): Expr[Num]   = arithmetic(left, "-", right)
-  @targetName("times") def *(right: Expr[Num]): Expr[Num]   = arithmetic(left, "*", right)
+  @targetName("plus") def +(right: Expr[Num]): Expr[Num]                  = arithmetic(left, "+", right)
+  @targetName("minus") def -(right: Expr[Num]): Expr[Num]                 = arithmetic(left, "-", right)
+  @targetName("times") def *(right: Expr[Num]): Expr[Num]                 = arithmetic(left, "*", right)
   @targetName("divided") inline def /(inline right: Expr[Num]): Expr[Num] =
     checkedDivision(left, "/", LiteralMacro.checkDivisor(right))
   @targetName("modulo") inline def %(inline right: Expr[Num]): Expr[Num] =

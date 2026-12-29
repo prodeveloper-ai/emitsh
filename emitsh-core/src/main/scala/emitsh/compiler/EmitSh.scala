@@ -24,7 +24,8 @@ object EmitSh:
       Verify(transformed, unused, config, errors)
       errors.toList match
         case Nil =>
-          val kept = if config.deadCodeElimination.getOrElse(true) then UnusedVars.without(transformed.main, unused) else transformed.main
+          val kept = if config.deadCodeElimination.getOrElse(true) then UnusedVars.without(transformed.main, unused)
+          else transformed.main
           Right(Render(transformed.copy(main = kept), config))
         case head :: tail => Left(Nel(head, tail))
     catch

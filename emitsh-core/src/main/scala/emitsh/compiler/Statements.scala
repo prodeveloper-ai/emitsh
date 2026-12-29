@@ -118,8 +118,8 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
         block(body, before)
       block(elseBody, before)
       before
-    case Stmt.While(cond, body, redirects) => loop(List(cond), body, redirects, before)
-    case Stmt.Until(cond, body, redirects) => loop(List(cond), body, redirects, before)
+    case Stmt.While(cond, body, redirects)                 => loop(List(cond), body, redirects, before)
+    case Stmt.Until(cond, body, redirects)                 => loop(List(cond), body, redirects, before)
     case Stmt.ForIn(name, scopeId, items, body, redirects) =>
       // The shell evaluates the items once, before the first turn.
       words(redirects ::: items, before)
@@ -180,10 +180,11 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
     val here  = before.loops - before.outside
     if count < 1 || count > here then
       val around = here match
-        case 0 if before.outside > 0 => "there is no loop around it inside the subshell, and a subshell cannot leave a loop outside of it"
-        case 0                       => "there is no loop around it"
-        case 1                       => "there is one loop around it"
-        case n                       => s"there are $n loops around it"
+        case 0 if before.outside > 0 =>
+          "there is no loop around it inside the subshell, and a subshell cannot leave a loop outside of it"
+        case 0 => "there is no loop around it"
+        case 1 => "there is one loop around it"
+        case n => s"there are $n loops around it"
       error(
         ErrorCode.InvalidControlFlow,
         s"$call${levels.fold("")(n => s"($n)")} cannot leave a loop here: $around",
@@ -208,18 +209,23 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   /** The shell evaluates the value first, so it can still read what had the name before. `define` is called next, when the
     * name stands for the variable of the script.
     */
-  private def assign(name: String, value: AssignRhs, before: State, definedIn: Int, define: () => Unit): State = value match
-    case AssignRhs.WordRhs(word, fallback) =>
-      words(List(word), before)
-      define()
-      block(fallback, before)
-      // Bash skips an assignment that divides by zero, and the variable keeps what it had.
-      if canFail(word) then before else before.copy(unchecked = before.unchecked - name)
-    case AssignRhs.ParseNumRhs(source, _, onInvalid) =>
-      words(List(source), before)
-      define()
-      invalid(name, onInvalid, before.copy(unchecked = before.unchecked.updated(name, Unchecked(definedIn, before.loops))))
-      before.copy(unchecked = before.unchecked - name)
+  private def assign(name: String, value: AssignRhs, before: State, definedIn: Int, define: () => Unit): State =
+    value match
+      case AssignRhs.WordRhs(word, fallback) =>
+        words(List(word), before)
+        define()
+        block(fallback, before)
+        // Bash skips an assignment that divides by zero, and the variable keeps what it had.
+        if canFail(word) then before else before.copy(unchecked = before.unchecked - name)
+      case AssignRhs.ParseNumRhs(source, _, onInvalid) =>
+        words(List(source), before)
+        define()
+        invalid(
+          name,
+          onInvalid,
+          before.copy(unchecked = before.unchecked.updated(name, Unchecked(definedIn, before.loops)))
+        )
+        before.copy(unchecked = before.unchecked - name)
 
   /** Every path through the fallback of `parseNum` must leave the script or the loop, or give the variable a number. */
   private def invalid(name: String, fallback: NumFallback, before: State): Unit = fallback match
@@ -252,16 +258,16 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
           s"and $held would hold a text that is no number",
         "Give the result of the division to a variable with define first, before the parseNum, and use that in the fallback.",
       )
-    case pipe: Pipeline.Pipe         => lostReads(pipe)
+    case pipe: Pipeline.Pipe       => lostReads(pipe)
     case capture: WordPart.Capture =>
       lostReads(capture)
       if hidesPipes && !capture.anyPipe then pipes(capture.andOr).foreach(hiddenFailure)
-    case Pipeline.ReadInto(name, owner, _, _, _) => use(name, owner, before)
-    case WordPart.VarRef(name, owner)            => read(name, owner, before)
-    case ArithExpr.VarRef(name, owner)           => read(name, Some(owner), before)
+    case Pipeline.ReadInto(name, owner, _, _, _)                                     => use(name, owner, before)
+    case WordPart.VarRef(name, owner)                                                => read(name, owner, before)
+    case ArithExpr.VarRef(name, owner)                                               => read(name, Some(owner), before)
     case WordPart.ParamExpand(WordPart.VarRef(name, None), ParamOp.AssignDefault(_)) => change(name, before)
-    case redirect: Redirect                      => redirection(redirect)
-    case _                                       => ()
+    case redirect: Redirect                                                          => redirection(redirect)
+    case _                                                                           => ()
 
   /** The shell runs these commands in a copy of itself, which takes the line with it when it ends. */
   private def lostReads(commands: Node): Unit =
@@ -292,12 +298,13 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   private def hiddenFailure(stages: List[Pipeline]): Unit =
     stages.init.indexWhere(mayFail) match
       case -1 => ()
-      case i =>
+      case i  =>
         def text(some: List[Pipeline]) = some.map(Render.commandText).mkString(" | ")
         val culprit = text(List(stages(i)))
         val why     = if onlyPrints(stages(i)) then "a value in it is not set or cannot be calculated" else "it fails"
-        val advice =
-          if onlyPrints(stages(i)) then "Give that value to a variable with define first, which ends the script if there is none, and print the variable. Or"
+        val advice  =
+          if onlyPrints(stages(i)) then
+            "Give that value to a variable with define first, which ends the script if there is none, and print the variable. Or"
           else
             s"Take the output of `${text(stages.take(i + 1))}` into a variable, val out = define(\"out\", capture(...) orElse exit(1)), and " +
               s"feed the rest from it: capture(echo(out) | ...). Or"
@@ -324,24 +331,24 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
 
   /** Whether the shell can stop at this value: under `set -u` at one that is not set. */
   private def maybeNoValue(node: Node): Boolean = node match
-    case WordPart.VarRef(_, None)           => true
-    case WordPart.SpecialParam(symbol)      => symbol != "0" && symbol.forall(_.isDigit)
-    case WordPart.ParamExpand(_, ParamOp.OrFail(_)) => true
+    case WordPart.VarRef(_, None)                             => true
+    case WordPart.SpecialParam(symbol)                        => symbol != "0" && symbol.forall(_.isDigit)
+    case WordPart.ParamExpand(_, ParamOp.OrFail(_))           => true
     case WordPart.ParamExpand(_, ParamOp.Default(_, word))    => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.Alt(word))           => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) => maybeNoValue(word)
-    case WordPart.ParamExpand(_: Int, _)    => true
+    case WordPart.ParamExpand(_: Int, _)                      => true
     // The author has accepted a failure in it.
-    case WordPart.Capture(_, _)             => false
+    case WordPart.Capture(_, _)                             => false
     case division: ArithExpr.BinOp if isUncertain(division) => true
-    case _                                  => Tree.children(node).exists(maybeNoValue)
+    case _                                                  => Tree.children(node).exists(maybeNoValue)
 
   private def redirection(redirect: Redirect): Unit =
     val fds = redirect match
-      case Redirect.ToFile(fd, _, _)          => List(fd)
-      case Redirect.FromFile(fd, _)           => List(fd)
-      case Redirect.Dup(from, to, _)          => List(from, to)
-      case Redirect.Close(fd)                 => List(fd)
+      case Redirect.ToFile(fd, _, _)             => List(fd)
+      case Redirect.FromFile(fd, _)              => List(fd)
+      case Redirect.Dup(from, to, _)             => List(from, to)
+      case Redirect.Close(fd)                    => List(fd)
       case Redirect.HereDoc(fd, delimiter, body) =>
         // The shell compares the lines as they are written, before it puts any value in.
         if Render.hereDocText(body).split("\n", -1).contains(delimiter) then
@@ -417,7 +424,8 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       )
     if changed(name) then taken(name)
 
-  private def status(code: Either[Int, Word], before: State): Unit = code.fold(checkStatus, word => words(List(word), before))
+  private def status(code: Either[Int, Word], before: State): Unit =
+    code.fold(checkStatus, word => words(List(word), before))
 
   private def checkStatus(code: Int): Unit =
     if code < 0 || code > 255 then
@@ -429,14 +437,14 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
 
   /** Whether the shell surely leaves the script, the function or the loop at the end of these statements. */
   private def terminates(stmts: List[Stmt]): Boolean = stmts.lastOption.exists:
-    case Stmt.Exit(code)                    => !code.exists(canFail)
-    case Stmt.Return(code)                  => !code.exists(canFail)
-    case Stmt.Break(_) | Stmt.Continue(_)   => true
+    case Stmt.Exit(code)                  => !code.exists(canFail)
+    case Stmt.Return(code)                => !code.exists(canFail)
+    case Stmt.Break(_) | Stmt.Continue(_) => true
     // A redirection that fails would skip the branches.
-    case Stmt.If(branches, elseBody, Nil)   => branches.forall((_, body) => terminates(body)) && terminates(elseBody)
-    case Stmt.Match(_, branches, Nil)       =>
+    case Stmt.If(branches, elseBody, Nil) => branches.forall((_, body) => terminates(body)) && terminates(elseBody)
+    case Stmt.Match(_, branches, Nil)     =>
       branches.exists(_._1.contains(CasePattern.Glob("*"))) && branches.forall((_, body) => terminates(body))
-    case _                                  => false
+    case _ => false
 
   /** Bash skips a command with a division by zero in it, `exit` as well, and leaves every statement that is around it. */
   private def canFail(word: Word): Boolean = Tree.all(List(word)).exists:
@@ -446,7 +454,8 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   private def isUncertain(expr: ArithExpr.BinOp): Boolean =
     (expr.op == "/" || expr.op == "%") && !expr.right.isInstanceOf[ArithExpr.Lit]
 
-  private def error(code: ErrorCode, message: String, hint: String): Unit = errors += ScriptError(code, message, context, hint)
+  private def error(code: ErrorCode, message: String, hint: String): Unit =
+    errors += ScriptError(code, message, context, hint)
 
   /** One mistake with a variable shows wherever the variable is used, and is reported for the first use. */
   private def once(code: ErrorCode, message: String, hint: String): Unit =

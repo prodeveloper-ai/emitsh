@@ -25,7 +25,9 @@ final case class Shell(
 
   /** The version the shell reports, when the matrix pins one. */
   def reportedVersion: Option[String] =
-    versionProbe.map((probe, _) => TempDir("emitsh-version")(d => exec(List("sh", "-c", probe), d, Map.empty, "").stdout.trim))
+    versionProbe.map((probe, _) =>
+      TempDir("emitsh-version")(d => exec(List("sh", "-c", probe), d, Map.empty, "").stdout.trim)
+    )
 
   /** PATH as the shell has it, which in a container is not the one of this machine. */
   private[test] lazy val searchPath: String = ask("printf %s \"$PATH\"")
@@ -41,7 +43,7 @@ final case class Shell(
 
   private def exec(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
     container match
-      case None => Exec.run(command, cwd, env, stdin)
+      case None    => Exec.run(command, cwd, env, stdin)
       case Some(c) => ContainerJobs.of(c).run(command, cwd, env, stdin)
 
 /** A running container, and the program that reaches it: podman or docker. */
@@ -52,7 +54,9 @@ final case class Container(engine: String, name: String)
   */
 object ShellMatrix:
   lazy val shells: List[Shell] =
-    sys.env.get("EMITSH_MATRIX").fold(local)(file => pinned(Path.of(file), sys.env.getOrElse("EMITSH_ENGINE", "podman")))
+    sys.env.get("EMITSH_MATRIX").fold(local)(file =>
+      pinned(Path.of(file), sys.env.getOrElse("EMITSH_ENGINE", "podman"))
+    )
 
   def isPinned: Boolean = sys.env.contains("EMITSH_MATRIX")
 
@@ -63,8 +67,13 @@ object ShellMatrix:
     Files.readAllLines(file).asScala.toList.filterNot(l => l.isBlank || l.startsWith("#")).map { line =>
       line.split("\t").toList match
         case List(id, tiers, service, _, program, version, probe) =>
-          Shell(id, tiers.split(",").toSet, program.split(" ").toList, Some((probe, version)),
-            Some(Container(engine, s"emitsh-$service")))
+          Shell(
+            id,
+            tiers.split(",").toSet,
+            program.split(" ").toList,
+            Some((probe, version)),
+            Some(Container(engine, s"emitsh-$service"))
+          )
         case other => throw IllegalArgumentException(s"$file: ${other.size} columns instead of 7: $line")
     }
 
@@ -77,4 +86,6 @@ object ShellMatrix:
     ).filter(s => onPath(s.program.head))
 
   private[test] def onPath(program: String): Boolean =
-    sys.env.getOrElse("PATH", "").split(java.io.File.pathSeparator).exists(d => d.nonEmpty && Files.isExecutable(Path.of(d, program)))
+    sys.env.getOrElse("PATH", "").split(java.io.File.pathSeparator).exists(d =>
+      d.nonEmpty && Files.isExecutable(Path.of(d, program))
+    )

@@ -77,7 +77,10 @@ object IdentMacro:
   def varName(name: Expr[String])(using Quotes): Expr[Checked[VarName, String]] =
     val n = identifier(name, "shell variable name")
     if ReadOnly(n) then
-      refuse(s"\"$n\" cannot be a shell variable name: it is read-only in Bash, so assigning it fails. Choose another name.", name)
+      refuse(
+        s"\"$n\" cannot be a shell variable name: it is read-only in Bash, so assigning it fails. Choose another name.",
+        name
+      )
     if NotKept(n) then
       refuse(
         s"\"$n\" cannot be a shell variable name: the shell sets it for its own use, so a script cannot rely " +
@@ -98,7 +101,10 @@ object IdentMacro:
         name,
       )
     if NotPassed(n) then
-      refuse(s"\"$n\" cannot be set for a command: Bash uses the name itself and does not pass the value on. Choose another name.", name)
+      refuse(
+        s"\"$n\" cannot be set for a command: Bash uses the name itself and does not pass the value on. Choose another name.",
+        name
+      )
     Checked.certify(Expr(n))
 
   def fnName(name: Expr[String])(using Quotes): Expr[Checked[FnName, String]] =
@@ -130,7 +136,10 @@ object IdentMacro:
         id,
       )
     if Caps.builtin.exists(_.ids.contains(i)) then
-      refuse(s"\"$i\" is a capability of ${Product.name}: opt in to it with Caps.$i, or choose another id for your own.", id)
+      refuse(
+        s"\"$i\" is a capability of ${Product.name}: opt in to it with Caps.$i, or choose another id for your own.",
+        id
+      )
     Checked.certify(Expr(i))
 
   private def identifier(name: Expr[String], what: String)(using Quotes): String =
@@ -157,4 +166,5 @@ object IdentMacro:
       at,
     )
 
-  private def refuse(message: String, at: Expr[Any])(using Quotes): Nothing = quotes.reflect.report.errorAndAbort(message, at)
+  private def refuse(message: String, at: Expr[Any])(using Quotes): Nothing =
+    quotes.reflect.report.errorAndAbort(message, at)

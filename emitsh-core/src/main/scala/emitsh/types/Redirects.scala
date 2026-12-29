@@ -28,7 +28,9 @@ private[emitsh] object HereDoc:
       refuse("this here-document holds the character U+0001, which Bash 3.2 drops there.")
     for case WordPart.ParamExpand(_, op) <- nodes; word <- Ast.Tree.operand(op); text <- texts(word) do
       if text.contains('"') || text.contains('\u0001') then
-        refuse("a value of this here-document has a default or message with a double quote in it, which Bash 3.2 reads in another way there.")
+        refuse(
+          "a value of this here-document has a default or message with a double quote in it, which Bash 3.2 reads in another way there."
+        )
     for case WordPart.Capture(commands, _) <- nodes do
       if literals(commands).exists(_.contains("\\\n")) then
         refuse("a capture in this here-document has a backslash at the end of a line, and Bash would drop both.")
@@ -42,5 +44,7 @@ private[emitsh] object HereDoc:
             "of macOS, cannot find the end of such a capture."
         )
 
-  private def texts(word: Ast.Word): List[String]       = word.parts.collect { case WordPart.Lit(text) => text }
-  private def literals(node: Ast.Node): Iterator[String] = Ast.Tree.all(List(node)).collect { case WordPart.Lit(text) => text }
+  private def texts(word: Ast.Word): List[String]        = word.parts.collect { case WordPart.Lit(text) => text }
+  private def literals(node: Ast.Node): Iterator[String] = Ast.Tree.all(List(node)).collect { case WordPart.Lit(text) =>
+    text
+  }

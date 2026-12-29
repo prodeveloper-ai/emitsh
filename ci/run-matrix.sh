@@ -35,8 +35,8 @@ done
 export EMITSH_MATRIX="$root/ci/shells.tsv" EMITSH_ENGINE="$engine" EMITSH_WORK="$work"
 export EMITSH_SHELLCHECK_IMAGE="$shellcheck_image"
 cd "$root"
-# The core tests are compiled afresh: many of them are snippets that the compiler checks while it compiles the test, and sbt
+# The tests are compiled afresh: many of them are snippets that the compiler checks while it compiles the test, and sbt
 # keeps their old results when only the inside of a macro has changed.
-[ "$#" -gt 0 ] || set -- '+emitshCoreTests/clean' '+testFull'
+[ "$#" -gt 0 ] || set -- '+emitshCore/Test/clean' '+emitshTest/Test/clean' '+testFull'
 # --server: sbt's client would hand the work to a server that was started without these variables
 sbt --server "$@" </dev/null

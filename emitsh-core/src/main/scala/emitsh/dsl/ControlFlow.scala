@@ -35,7 +35,8 @@ final class WhenBranch[T <: ShellTarget, C <: Capability] private[emitsh] (b: Bu
     new WhenBranch(b, next)
 
   /** `else ...` */
-  def otherwise(body: Builder[T, C] ?=> Unit): Unit = b.amend(stmt, new Stmt.If(stmt.branches, b.block(body), stmt.redirects))
+  def otherwise(body: Builder[T, C] ?=> Unit): Unit =
+    b.amend(stmt, new Stmt.If(stmt.branches, b.block(body), stmt.redirects))
 
 /** `while condition; do ... done`. A condition that cannot be asked counts as "no", so the loop ends. */
 def loopWhile[T <: ShellTarget, C <: Capability](cond: => Cond, redirects: RedirectSpec*)(using
@@ -83,7 +84,10 @@ private def checkLoopCondition(cond: Cond, goesOnIf: Boolean): Unit =
   * does not split it. The variable has the type that all items share, and belongs to the body. A redirection among the items is
   * one of the whole loop.
   */
-inline def forEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <: Capability](inline name: String, items: V*)(using
+inline def forEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <: Capability](
+    inline name: String,
+    items: V*
+)(using
     i: Items[V, A],
     b: Builder[T, C],
 )(body: Builder[T, C] ?=> Var[A] => Unit): Unit =
@@ -94,24 +98,34 @@ def checkedForEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <:
     name: Checked[IdentMacro.VarName, String],
     items: V*
 )(using i: Items[V, A], b: Builder[T, C])(body: Builder[T, C] ?=> Var[A] => Unit): Unit =
-  val each      = items.map(i.itemOf).toList
-  val variable  = name.proven
-  var scope     = b.scopeId
-  val stmts     = b.block { inner ?=>
+  val each     = items.map(i.itemOf).toList
+  val variable = name.proven
+  var scope = b.scopeId
+  val stmts = b.block { inner ?=>
     scope = inner.scopeId
     body(new Var(variable, scope))
   }
-  b.emit(Stmt.ForIn(variable, scope, each.collect { case item: ArgItem => item }, stmts, each.collect { case r: Ast.Redirect => r }))
+  b.emit(Stmt.ForIn(
+    variable,
+    scope,
+    each.collect { case item: ArgItem => item },
+    stmts,
+    each.collect { case r: Ast.Redirect => r }
+  ))
 
 /** `break`: leaves the loop, or as many loops around this statement as `levels` says. */
-def breakLoop(levels: Int = 1)(using b: Builder[Posix2017, Capability]): Unit = b.emit(Stmt.Break(Option.when(levels != 1)(levels)))
+def breakLoop(levels: Int = 1)(using b: Builder[Posix2017, Capability]): Unit =
+  b.emit(Stmt.Break(Option.when(levels != 1)(levels)))
 
 /** `continue`: goes on with the next turn of the loop, or of the one that `levels` says, counted from the inside. */
 def continueLoop(levels: Int = 1)(using b: Builder[Posix2017, Capability]): Unit =
   b.emit(Stmt.Continue(Option.when(levels != 1)(levels)))
 
 /** A branch of [[matchOn]]. */
-final class CaseBranch private[emitsh] (private[emitsh] val patterns: List[Ast.CasePattern], private[emitsh] val body: List[Stmt])
+final class CaseBranch private[emitsh] (
+    private[emitsh] val patterns: List[Ast.CasePattern],
+    private[emitsh] val body: List[Stmt]
+)
 
 /** What to do for a value that matches one of these patterns. It is a value, which [[matchOn]] writes into the script. */
 def caseOf[T <: ShellTarget, C <: Capability](first: Pattern, more: Pattern*)(using
@@ -130,7 +144,8 @@ def caseOf[T <: ShellTarget, C <: Capability](first: Pattern, more: Pattern*)(us
   */
 def matchOn(value: Expr[Str], redirects: RedirectSpec*)(first: CaseBranch, more: CaseBranch*)(using
     b: Builder[Posix2017, Capability]
-): Unit = b.emit(Stmt.Match(value.word, (first +: more).map(branch => branch.patterns -> branch.body).toList, nodes(redirects)))
+): Unit =
+  b.emit(Stmt.Match(value.word, (first +: more).map(branch => branch.patterns -> branch.body).toList, nodes(redirects)))
 
 /** `( ... )`: runs the body in a copy of the shell. What it changes, a variable or the directory, ends with it, and so does an
   * `exit`: with a status other than 0 the script ends too, under `set -e`.
@@ -172,9 +187,11 @@ def waitFor(first: Expr[Num], more: Expr[Num]*)(using b: Builder[Posix2017, Capa
   * With fewer arguments than that, the script ends under `set -e`, in Bash without a message. Compare with `argCount` first.
   */
 def shift(count: NumArg = 1)(using b: Builder[Posix2017, Capability]): Unit = count match
-  case n: Int if n < 0 => throw IllegalArgumentException(s"shift cannot drop $n arguments: the number must not be negative.")
-  case 1               => b.emit(Stmt.Shift(None))
-  case n               => b.emit(Stmt.Shift(Some(wordOf(n))))
+  case n: Int if n < 0 =>
+    throw IllegalArgumentException(s"shift cannot drop $n arguments: the number must not be negative.")
+  case 1 => b.emit(Stmt.Shift(None))
+  case n => b.emit(Stmt.Shift(Some(wordOf(n))))
 
 /** `set -- ...`: replaces the arguments of the script. */
-def setArgs(args: WordArg*)(using b: Builder[Posix2017, Capability]): Unit = b.emit(Stmt.SetPositional(args.map(argItem).toList))
+def setArgs(args: WordArg*)(using b: Builder[Posix2017, Capability]): Unit =
+  b.emit(Stmt.SetPositional(args.map(argItem).toList))

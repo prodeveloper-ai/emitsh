@@ -5,12 +5,25 @@
 You need a JDK (17 or newer) and sbt.
 
 ```sh
-sbt emitshCoreTests/testFull   # the core suites, in the shells found on this machine
-ci/run-matrix.sh               # all suites in the pinned shells, on both Scala versions; needs podman or docker
-ci/smoke-scala-cli.sh          # a script in a single file, with scala-cli
+sbt testFull                 # all suites, in the shells found on this machine
+sbt scalafmtAll scalafmtSbt  # formats the Scala code; CI refuses code that is not formatted
+ci/run-matrix.sh             # all suites in the pinned shells, on both Scala versions; needs podman or docker
+ci/smoke-scala-cli.sh        # a script in a single file, with scala-cli
 ```
 
 Run `ci/run-matrix.sh` before you open a pull request that changes code.
+
+Wishes and bugs go to [GitHub Issues](https://github.com/prodeveloper-ai/emitsh/issues).
+
+## Code Style
+
+scalafmt decides the layout, and the compiler refuses unused code.
+What neither can check:
+
+- Write the indentation syntax of Scala 3, without braces and `end` markers unless a block is hard to follow.
+- A comment says why, or what the shells do, and not what the code already says.
+- The name of a test says the behaviour it proves, with the ID of the requirement if there is one: `CR-6: ...`.
+- A golden text changes only when the output is meant to change, and the pull request says why.
 
 ## Pull Requests and Commit Messages
 
@@ -55,5 +68,5 @@ feat(bash32): guard empty arrays under set -u
 ```
 
 ```text
-build: scaffold emitsh-core, emitsh-test, and emitsh-core-tests
+build: scaffold emitsh-core and emitsh-test
 ```

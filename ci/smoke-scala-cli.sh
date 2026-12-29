@@ -10,8 +10,11 @@ work=$root/target/smoke
 mkdir -p "$work"
 
 cd "$root"
+# Published under the version that the script asks for, whatever the tags say.
+version=$(sed -n 's|^//> using dep ai.prodeveloper::emitsh-core:||p' examples/single-file/Greet.scala)
 # Only the build for Scala 3.3 LTS: Scala 3.9 can read it, and the other way round it does not work.
-sbt --server "set emitshCore / publishTo := Some(MavenCache(\"smoke\", file(\"$work/repository\")))" \
+sbt --server "set ThisBuild / version := \"$version\"" \
+  "set emitshCore / publishTo := Some(MavenCache(\"smoke\", file(\"$work/repository\")))" \
   emitshCore/publish </dev/null
 
 # A copy, because scala-cli writes a folder of its own beside the source.

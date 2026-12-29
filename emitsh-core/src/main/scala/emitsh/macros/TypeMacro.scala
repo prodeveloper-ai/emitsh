@@ -51,12 +51,18 @@ object TypeMacro:
     import quotes.reflect.*
     val (what, example, read) = call.valueOrAbort match
       case "arg" => ("an argument", "arg[Str](1) for any text, or a more exact one such as arg[Path](1)", "arg[Str](1)")
-      case _ =>
-        ("a variable of the environment", "envVar[Str](\"NAME\") for any text, or a more exact one such as envVar[Path](\"HOME\")", "envVar[Str](\"NAME\")")
+      case _     =>
+        (
+          "a variable of the environment",
+          "envVar[Str](\"NAME\") for any text, or a more exact one such as envVar[Path](\"HOME\")",
+          "envVar[Str](\"NAME\")"
+        )
     val advice = s"Name the type of the value: $example"
     val meant  = claimed[A](call.valueOrAbort, what, advice, s"val n = define(\"n\", parseNum($read) orElse exit(1))")
     if meant <:< TypeRepr.of[Silent] then
-      report.errorAndAbort(s"${call.valueOrAbort}[${name[A]}] is refused: Silent is said of a command that prints nothing. $advice.")
+      report.errorAndAbort(
+        s"${call.valueOrAbort}[${name[A]}] is refused: Silent is said of a command that prints nothing. $advice."
+      )
     Checked.certify(call)
 
   /** The class behind `A`, unless it is a number or not known. */
@@ -104,12 +110,12 @@ object TypeMacro:
     import quotes.reflect.*
     def resolve(t: TypeRepr): TypeRepr = t.dealias.simplified match
       // A value can have more types than the one its declaration shows, as the null of `A & Num` has.
-      case single if single.isSingleton => refuse("it is the type of a single value")
-      case AnnotatedType(inner, _) => resolve(inner)
-      case Refinement(parent, _, _) => resolve(parent)
-      case ref: TypeRef if ref.isOpaqueAlias => resolve(ref.translucentSuperType)
+      case single if single.isSingleton                         => refuse("it is the type of a single value")
+      case AnnotatedType(inner, _)                              => resolve(inner)
+      case Refinement(parent, _, _)                             => resolve(parent)
+      case ref: TypeRef if ref.isOpaqueAlias                    => resolve(ref.translucentSuperType)
       case AppliedType(ref: TypeRef, args) if ref.isOpaqueAlias => resolve(ref.translucentSuperType.appliedTo(args))
-      case other => other
+      case other                                                => other
     val meant = resolve(tpe)
     meant match
       case _: OrType  => refuse("it is a union of types")

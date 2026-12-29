@@ -19,13 +19,19 @@ object HostAssert:
   def assertFailsWith(unit: CompilationUnit[?, ?], expectedCodes: ErrorCode*): List[ScriptError] =
     assertFailsWith(unit, CompileConfig.default, expectedCodes*)
 
-  def assertFailsWith(unit: CompilationUnit[?, ?], config: CompileConfig, expectedCodes: ErrorCode*): List[ScriptError] =
+  def assertFailsWith(
+      unit: CompilationUnit[?, ?],
+      config: CompileConfig,
+      expectedCodes: ErrorCode*
+  ): List[ScriptError] =
     EmitSh.compile(unit, config) match
       case Right(shell) => fail(s"must be refused with ${names(expectedCodes)}, and compiles to:\n$shell")
       case Left(errors) =>
         val found = errors.toList
         if names(found.map(_.code)) != names(expectedCodes) then
-          fail(s"must be refused with ${names(expectedCodes)}, and is with ${names(found.map(_.code))}:\n${describe(found)}")
+          fail(
+            s"must be refused with ${names(expectedCodes)}, and is with ${names(found.map(_.code))}:\n${describe(found)}"
+          )
         found
 
   /** Some error has this code, and a hint that says this. */
@@ -34,7 +40,11 @@ object HostAssert:
       fail(s"no ${names(List(code))} with the hint \"$hint\" in:\n${describe(errors)}")
 
   /** The script compiles to exactly this text. */
-  def assertSnapshot(unit: CompilationUnit[?, ?], expectedShell: String, config: CompileConfig = CompileConfig.default): Unit =
+  def assertSnapshot(
+      unit: CompilationUnit[?, ?],
+      expectedShell: String,
+      config: CompileConfig = CompileConfig.default
+  ): Unit =
     same("the expected text", expectedShell, "the compiled script", assertCompiles(unit, config))
 
   /** The script compiles to the same bytes every time. `unit` is evaluated twice, so a script that is given as a
@@ -45,10 +55,12 @@ object HostAssert:
 
   private def same(nameA: String, a: String, nameB: String, b: String): Unit =
     if a != b then
-      val (linesA, linesB)          = (a.split("\n", -1).toList, b.split("\n", -1).toList)
-      val at                        = linesA.map(Some(_)).zipAll(linesB.map(Some(_)), None, None).indexWhere(_ != _)
+      val (linesA, linesB) = (a.split("\n", -1).toList, b.split("\n", -1).toList)
+      val at               = linesA.map(Some(_)).zipAll(linesB.map(Some(_)), None, None).indexWhere(_ != _)
       def line(lines: List[String]) = lines.lift(at).fold("(no such line)")(l => s"\"$l\"")
-      fail(s"$nameA and $nameB differ at line ${at + 1}:\n  ${line(linesA)}\n  ${line(linesB)}\n--- $nameA\n$a\n--- $nameB\n$b")
+      fail(
+        s"$nameA and $nameB differ at line ${at + 1}:\n  ${line(linesA)}\n  ${line(linesB)}\n--- $nameA\n$a\n--- $nameB\n$b"
+      )
 
   private def names(codes: Seq[ErrorCode]): String =
     if codes.isEmpty then "no code" else codes.map(c => s"${c.id} $c").sorted.mkString(", ")

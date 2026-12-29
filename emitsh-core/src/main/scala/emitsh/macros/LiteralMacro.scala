@@ -23,7 +23,8 @@ object LiteralMacro:
   inline def checkDivisor(inline divisor: NumArg): Checked[Divisor, NumArg] = ${ LiteralMacro.divisor('divisor) }
 
   /** The delimiter of a here-document whose body is not text known here. */
-  inline def checkHereDoc(inline delimiter: String): Checked[HereDocDelimiter, String] = ${ hereDocDelimiter('delimiter) }
+  inline def checkHereDoc(inline delimiter: String): Checked[HereDocDelimiter, String] =
+    ${ hereDocDelimiter('delimiter) }
 
   /** The delimiter of a here-document, checked against its body when that is a literal. Any other body is
     * checked when the script is compiled to shell.
@@ -43,8 +44,12 @@ object LiteralMacro:
   def divisor(value: Expr[NumArg])(using Quotes): Expr[Checked[Divisor, NumArg]] =
     import quotes.reflect.*
     value match
-      case '{ $number: Int } if number.value.contains(0) => refuse("this divides by zero, which has no result. Divide by a number that is not zero, or leave the division out.", value)
-      case _                                             => ()
+      case '{ $number: Int } if number.value.contains(0) =>
+        refuse(
+          "this divides by zero, which has no result. Divide by a number that is not zero, or leave the division out.",
+          value
+        )
+      case _ => ()
     if !(value.asTerm.underlyingArgument.tpe.widen <:< TypeRepr.of[Int | emitsh.types.Expr[NonZero]]) then
       refuse(
         "the divisor is known only when the script runs, and it could be zero. Bash does not stop at a division by zero, even " +
@@ -99,7 +104,7 @@ object LiteralMacro:
         text(i) match
           case '\u0000' => Some(nulProblem)
           case '\''     => Some("has a single quote that would end it. Write \\' instead.")
-          case '\\' =>
+          case '\\'     =>
             val rest = text.substring(i + 1)
             // Bash keeps the low eight bits of an octal escape, so \400 is NUL as well.
             val escape: Either[String, Int] =
@@ -111,14 +116,17 @@ object LiteralMacro:
                   .orElse(Hex.findPrefixMatchOf(rest).map(m => (m.matched, Integer.parseInt(m.group(1), 16))))
                   .map((matched, code) => if code == 0 then Left(nulProblem) else Right(matched.length))
                   .orElse(Simple.findPrefixOf(rest).orElse(Control.findPrefixOf(rest)).map(e => Right(e.length)))
-                  .getOrElse(Left(s"has \\${rest.take(1)}, which starts no escape that every Bash reads alike. Write \\\\ for a backslash."))
+                  .getOrElse(Left(
+                    s"has \\${rest.take(1)}, which starts no escape that every Bash reads alike. Write \\\\ for a backslash."
+                  ))
             escape match
               case Left(problem) => Some(problem)
               case Right(length) => from(i + 1 + length)
           case _ => from(i + 1)
     from(0)
 
-  private def refuse(message: String, at: Expr[Any])(using Quotes): Nothing = quotes.reflect.report.errorAndAbort(message, at)
+  private def refuse(message: String, at: Expr[Any])(using Quotes): Nothing =
+    quotes.reflect.report.errorAndAbort(message, at)
 
 private[macros] object Literals:
   /** The value of a literal, which `what` names in the refusal of anything else. */

@@ -73,7 +73,8 @@ object WithFallback:
 sealed trait ParamRef[+A <: Str] extends Expr[A]:
   def name: String
   private[emitsh] def target: Ast.WordPart.VarRef | Int
-  private[emitsh] def expand[B <: Str](op: ParamOp): Expr[B] = new WordExpr(Ast.Word(Ast.WordPart.ParamExpand(target, op)))
+  private[emitsh] def expand[B <: Str](op: ParamOp): Expr[B] =
+    new WordExpr(Ast.Word(Ast.WordPart.ParamExpand(target, op)))
 
   /** `${name:+word}`: `word` if the parameter is set and not empty, and otherwise an empty text. */
   def alt(word: Arg): Expr[Str] = expand(ParamOp.Alt(wordOf(word)))
@@ -104,10 +105,12 @@ object ParamRef:
   // Extensions, because the word must be of the very type of the parameter, which a method of a covariant type cannot ask for.
   extension [A <: Str](parameter: ParamRef[A])
     /** `${name:-word}`: the value, or `word` if the parameter is not set or empty. */
-    def orDefault[V](word: V)(using w: WordOf[V, A]): Expr[A] = parameter.expand(ParamOp.Default(colon = true, w.wordOf(word)))
+    def orDefault[V](word: V)(using w: WordOf[V, A]): Expr[A] =
+      parameter.expand(ParamOp.Default(colon = true, w.wordOf(word)))
 
     /** `${name-word}`: the value, also an empty one, or `word` if the parameter is not set. */
-    def orDefaultUnset[V](word: V)(using w: WordOf[V, A]): Expr[A] = parameter.expand(ParamOp.Default(colon = false, w.wordOf(word)))
+    def orDefaultUnset[V](word: V)(using w: WordOf[V, A]): Expr[A] =
+      parameter.expand(ParamOp.Default(colon = false, w.wordOf(word)))
 
     /** `${name:?message}`: the value; if the parameter is not set or empty, the shell prints the message and ends. In a capture, a
       * pipe or a subshell only that ends.
@@ -118,8 +121,8 @@ object ParamRef:
 final class PositionalParam[+A <: Str] private[emitsh] (
     val index: Int
 ) extends ParamRef[A]:
-  def name: String                    = index.toString
-  private[emitsh] def target: Int     = index
+  def name: String                   = index.toString
+  private[emitsh] def target: Int    = index
   private[emitsh] def word: Ast.Word = Ast.Word(Ast.WordPart.SpecialParam(name))
 
 /** A variable of the script. It is made together with its first value, so it is never unset (SR-3).
@@ -168,7 +171,9 @@ final class EnvVar[A <: Str] private[emitsh] (
   /** Any variable can be read, so its name does not tell that the script may not change it. */
   private[emitsh] def requireWritable(what: String): Unit =
     if IdentMacro.ReadOnly(name) then
-      throw IllegalArgumentException(s"\"$name\" cannot be $what: it is read-only in Bash. Use a variable of another name.")
+      throw IllegalArgumentException(
+        s"\"$name\" cannot be $what: it is read-only in Bash. Use a variable of another name."
+      )
     if IdentMacro.NotKept(name) then
       throw IllegalArgumentException(
         s"\"$name\" cannot be $what: the shell sets it for its own use, so a script cannot rely on what it does with it. Use a " +

@@ -49,7 +49,9 @@ class LauncherSuite extends AnyFunSuite, ParallelTestExecution:
       ShRunner.runFile(path, sh, cwd, args, env, stubs = stubs)
 
     test(s"started by an absolute path (${sh.id})"):
-      project(root => assert(launch(s"$root/$place/my scripts/launch.sh", root.resolve("elsewhere"), List("a")) == started(root, "a")))
+      project(root =>
+        assert(launch(s"$root/$place/my scripts/launch.sh", root.resolve("elsewhere"), List("a")) == started(root, "a"))
+      )
 
     test(s"started by a relative path, from three places (${sh.id})"):
       project { root =>
@@ -89,7 +91,8 @@ class LauncherSuite extends AnyFunSuite, ParallelTestExecution:
       project { root =>
         val folder = s"$root/$place/my scripts"
         val caller = Files.writeString(root.resolve("caller.sh"), "exec \"$@\"\n").toString
-        def launch(command: String, env: Map[String, String]) = ShRunner.runFile(caller, sh, root, List(command, "a b"), env, stubs = stubs)
+        def launch(command: String, env: Map[String, String]) =
+          ShRunner.runFile(caller, sh, root, List(command, "a b"), env, stubs = stubs)
         assert(launch(s"./$place/my scripts/launch.sh", Map.empty) == started(root, "a b"))
         assert(launch("launch.sh", Map("PATH" -> s"$folder:/usr/bin:/bin")) == started(root, "a b"))
       }

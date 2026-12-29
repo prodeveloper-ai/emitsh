@@ -19,7 +19,11 @@ inline def typedCmd[A <: Str](program: String | Expr[Path], args: WordArg*): Com
   checkedTypedCmd(TypeMacro.checkClaimable[A]("typedCmd"), program, args*)
 
 /** What [[typedCmd]] expands to in the caller's code; only its check can make the token. */
-def checkedTypedCmd[A <: Str](claim: Checked[TypeMacro.Claimable[A], String], program: String | Expr[Path], args: WordArg*): Command[A] =
+def checkedTypedCmd[A <: Str](
+    claim: Checked[TypeMacro.Claimable[A], String],
+    program: String | Expr[Path],
+    args: WordArg*
+): Command[A] =
   claim.proven
   Command.of(wordOf(program), args)
 
@@ -50,5 +54,8 @@ inline def declareCapability[C <: Capability](
 ): CapSpec[C] = checkedCapability(IdentMacro.checkCapId[C](id), startupCheck)
 
 /** What [[declareCapability]] expands to in the caller's code; only its check can make `id`. */
-def checkedCapability[C <: Capability](id: Checked[IdentMacro.CapId[C], String], startupCheck: Option[AndOr[?]]): CapSpec[C] =
+def checkedCapability[C <: Capability](
+    id: Checked[IdentMacro.CapId[C], String],
+    startupCheck: Option[AndOr[?]]
+): CapSpec[C] =
   new CapSpec(Set(CapEntry(id.proven, startupCheck.map(_.ast))))

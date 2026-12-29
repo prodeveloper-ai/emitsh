@@ -41,10 +41,12 @@ object Redirect:
   def read(fd: Int, path: Expr[Path]): RedirectSpec = new RedirectSpec(Ast.Redirect.FromFile(descriptor(fd), path.word))
 
   /** `3>path`, which empties the file first. */
-  def write(fd: Int, path: Expr[Path]): RedirectSpec = new RedirectSpec(Ast.Redirect.ToFile(descriptor(fd), path.word, append = false))
+  def write(fd: Int, path: Expr[Path]): RedirectSpec =
+    new RedirectSpec(Ast.Redirect.ToFile(descriptor(fd), path.word, append = false))
 
   /** `3>>path` */
-  def append(fd: Int, path: Expr[Path]): RedirectSpec = new RedirectSpec(Ast.Redirect.ToFile(descriptor(fd), path.word, append = true))
+  def append(fd: Int, path: Expr[Path]): RedirectSpec =
+    new RedirectSpec(Ast.Redirect.ToFile(descriptor(fd), path.word, append = true))
 
   /** `3>&1`: what is written to `fd` goes where `to` goes at this point. */
   def duplicate(fd: Int, to: Int): RedirectSpec = new RedirectSpec(Ast.Redirect.Dup(descriptor(fd), descriptor(to)))

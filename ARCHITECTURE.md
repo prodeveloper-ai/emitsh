@@ -43,22 +43,24 @@ requirement):
 ```text
 emitsh/
 ├── emitsh-core/                 # Zero third-party runtime deps (Scala 3.3 LTS stdlib only)
-│   └── src/main/scala/emitsh/
-│       ├── target/               # ShellTarget lattice, Capability, CapSpec, Target entrypoints
-│       ├── types/                # Open Str hierarchy, Expr, Var, EnvVar, Spread, ArrayVar
-│       ├── ast/                  # Immutable AST internals (private[emitsh]); public unit handles
-│       ├── macros/               # Leaf validator macros (identifiers, literals, typedLit)
-│       ├── dsl/                  # Builder[+T, +C], core builtins, Namespace, ShFn
-│       ├── bash32/               # Tier 1 Bash 3.2+ operations (emitsh.bash32.*)
-│       ├── ext/                  # Public library extension factories & capability declarations
-│       └── compiler/             # 4-stage pipeline: Link, Transform, Verify, Render, Config
+│   ├── src/main/scala/emitsh/
+│   │   ├── target/               # ShellTarget lattice, Capability, CapSpec, Target entrypoints
+│   │   ├── types/                # Open Str hierarchy, Expr, Var, EnvVar, Spread, ArrayVar
+│   │   ├── ast/                  # Immutable AST internals (private[emitsh]); public unit handles
+│   │   ├── macros/               # Leaf validator macros (identifiers, literals, typedLit)
+│   │   ├── dsl/                  # Builder[+T, +C], core builtins, Namespace, ShFn
+│   │   ├── bash32/               # Tier 1 Bash 3.2+ operations (emitsh.bash32.*)
+│   │   ├── ext/                  # Public library extension factories & capability declarations
+│   │   └── compiler/             # 4-stage pipeline: Link, Transform, Verify, Render, Config
+│   └── src/test/scala/           # Suites that need no helper: types, macros, external visibility (VR-1)
 ├── emitsh-test/                 # Depends on emitsh-core; test helpers for downstream & core
-│   └── src/main/scala/emitsh/test/
-│       ├── HostAssert.scala      # Pure CR-1 compile, error-code, and snapshot assertions (VR-7)
-│       ├── ShRunner.scala        # Isolated ShFn & Script execution + PATH stubs (VR-3)
-│       ├── DiffRunner.scala      # Legacy vs. emitsh differential test harness (IR-4)
-│       ├── ShellMatrix.scala     # Pinned multi-shell discovery & ShellCheck helper (VR-4/5)
-│       └── Adversarial.scala     # Shared VR-6 adversarial input fixtures
+│   ├── src/main/scala/emitsh/test/
+│   │   ├── HostAssert.scala      # Pure CR-1 compile, error-code, and snapshot assertions (VR-7)
+│   │   ├── ShRunner.scala        # Isolated ShFn & Script execution + PATH stubs (VR-3)
+│   │   ├── DiffRunner.scala      # Legacy vs. emitsh differential test harness (IR-4)
+│   │   ├── ShellMatrix.scala     # Pinned multi-shell discovery & ShellCheck helper (VR-4/5)
+│   │   └── Adversarial.scala     # Shared VR-6 adversarial input fixtures
+│   └── src/test/scala/           # Suites of the helpers, and those of core that use them (errors, goldens, execution)
 ├── docs/                         # Refusal registry, target onboarding, contributor guide (NFR-3/5)
 └── examples/                     # Acceptance benchmarks & multi-library demo (not published in core)
     ├── benchmark-launcher/       # Benchmark 1: POSIX.1-2017 universal launcher

@@ -41,7 +41,9 @@ inline def defineLastStatus(inline name: String)(using Builder[Posix2017, Capabi
   checkedDefineLastStatus(IdentMacro.checkVarName[Posix2017](name))
 
 /** What [[defineLastStatus]] expands to in the caller's code; only its check can make `name`. */
-def checkedDefineLastStatus(name: Checked[IdentMacro.VarName, String])(using b: Builder[Posix2017, Capability]): Var[Num] =
+def checkedDefineLastStatus(name: Checked[IdentMacro.VarName, String])(using
+    b: Builder[Posix2017, Capability]
+): Var[Num] =
   b.emit(Stmt.SaveLastStatus(name.proven, b.scopeId, isDecl = true))
   new Var(name.proven, b.scopeId)
 
@@ -75,7 +77,7 @@ def checkedReturn(code: Checked[LiteralMacro.ExitCode, Int])(using b: Builder[Po
   * `define` or `:=`, because the shell ignores a capture that fails in `export NAME=$(...)`.
   */
 def exportVar(variable: Var[?] | EnvVar[?])(using b: Builder[Posix2017, Capability]): Unit = b.emit(variable match
-  case own: Var[?]     => Stmt.ExportVar(own.name, Some(own.ownerScopeId))
+  case own: Var[?]      => Stmt.ExportVar(own.name, Some(own.ownerScopeId))
   case other: EnvVar[?] => Stmt.ExportVar(other.name, None))
 
 /** Removes a variable from the environment: `unset -v NAME`. A variable of the script always has a value, so it cannot be removed. */

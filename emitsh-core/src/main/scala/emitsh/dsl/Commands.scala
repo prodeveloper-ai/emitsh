@@ -38,7 +38,7 @@ def printf(format: String, args: WordArg*): Command[Str] =
   Command.of(Ast.Word.lit("printf"), operands(oneLine(format)) ++ args)
 
 private def oneLine(format: String): String =
-  val out     = StringBuilder()
+  val out = StringBuilder()
   var escaped = false // The character follows a backslash that belongs to it.
   for c <- format do
     c match

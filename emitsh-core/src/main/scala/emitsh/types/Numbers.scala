@@ -29,7 +29,7 @@ final class NumCheck private[emitsh] (
       b: Builder[T, C]
   )(fallback: Builder[T, C] ?=> NumArg): CheckedNum =
     var value: Option[Ast.Word] = None
-    val prelude                 = b.block { value = Some(wordOf(fallback)) }
+    val prelude = b.block { value = Some(wordOf(fallback)) }
     new CheckedNum(source, trim, NumFallback.Default(prelude, value.get))
 
 object NumCheck:

@@ -10,6 +10,14 @@ A statically typed Scala 3 DSL that generates clean, portable, standalone shell 
 - [PLAN.md](PLAN.md): the milestones to version 1
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to build, test and propose a change
 
+## Modules
+
+| Module | What it is for |
+|---|---|
+| [emitsh-core](emitsh-core/README.md) | writing scripts and compiling them |
+| [emitsh-test](emitsh-test/README.md) | testing scripts, in Scala and in real shells |
+| [examples](examples/README.md) | scripts to read and to start from |
+
 ## An example
 
 [Launcher.scala](examples/benchmark-launcher/src/main/scala/launcher/Launcher.scala) compiles to [launch.sh](examples/benchmark-launcher/generated/launch.sh).

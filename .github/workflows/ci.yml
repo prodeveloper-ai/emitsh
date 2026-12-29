@@ -5,10 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }  # the version comes from the tags
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: sbt/setup-sbt@v1
+      - run: sbt --server scalafmtCheckAll scalafmtSbtCheck
   pinned-shells:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }  # the version comes from the tags
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
       - uses: sbt/setup-sbt@v1
@@ -19,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }  # the version comes from the tags
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
       - uses: sbt/setup-sbt@v1
@@ -30,6 +41,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }  # the version comes from the tags
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
       - uses: sbt/setup-sbt@v1

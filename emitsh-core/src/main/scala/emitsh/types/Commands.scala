@@ -41,9 +41,9 @@ private object Redirects:
   def out(path: Expr[Path], append: Boolean): Redirect = Redirect.ToFile(Fd.Stdout, path.word, append)
   def err(path: Expr[Path]): Redirect                  = Redirect.ToFile(Fd.Stderr, path.word, append = false)
   def in(path: Expr[Path]): Redirect                   = Redirect.FromFile(Fd.Stdin, path.word)
-  val outToErr: Redirect                               = Redirect.Dup(Fd.Stdout, Fd.Stderr)
-  val errToOut: Redirect                               = Redirect.Dup(Fd.Stderr, Fd.Stdout)
-  val closeOut: Redirect                               = Redirect.Close(Fd.Stdout)
+  val outToErr: Redirect  = Redirect.Dup(Fd.Stdout, Fd.Stderr)
+  val errToOut: Redirect  = Redirect.Dup(Fd.Stderr, Fd.Stdout)
+  val closeOut: Redirect  = Redirect.Close(Fd.Stdout)
   val outToNull: Redirect = Redirect.ToFile(Fd.Stdout, Ast.Word.lit("/dev/null"), append = false)
 
   /** The command with one more redirection. Every redirection of a command is added here, after its `withEnv`. */
@@ -194,8 +194,8 @@ private object CommandEnv:
     */
   def checkRedirect(command: Ast.Pipeline & Ast.Redirectable, redirect: Redirect): Unit =
     val names = command match
-      case cmd: Ast.Pipeline.Cmd                                => cmd.env.map(_._1).toSet
-      case read: Ast.Pipeline.ReadInto if !read.rawMode         => Set("IFS")
+      case cmd: Ast.Pipeline.Cmd                                   => cmd.env.map(_._1).toSet
+      case read: Ast.Pipeline.ReadInto if !read.rawMode            => Set("IFS")
       case _: Ast.Pipeline.ReadInto | _: Ast.Pipeline.CallExternFn => Set.empty
     if names.nonEmpty then
       val (place, isHereDoc) = redirect match
@@ -208,8 +208,8 @@ private object CommandEnv:
               s"$name into the text, and the other shells the old one."
           )
       Ast.Tree.all(List(redirect)).foreach:
-        case WordPart.VarRef(read, _)    => reads(read)
-        case ArithExpr.VarRef(read, _)   => reads(read)
+        case WordPart.VarRef(read, _)                                         => reads(read)
+        case ArithExpr.VarRef(read, _)                                        => reads(read)
         case WordPart.Capture(_, _) if command.isInstanceOf[Ast.Pipeline.Cmd] =>
           refuseRedirect(
             s"$place of this command holds a capture, and the command sets ${names.toList.sorted.mkString(", ")} for itself: in " +

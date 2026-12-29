@@ -57,9 +57,9 @@ starts:
   - `emitsh-test` (published): depends **only** on `emitsh-core`; exposes
     framework-agnostic assertions (`AssertionError` and structured result
     types) so no test framework leaks onto downstream users' classpaths.
-  - `emitsh-core-tests` (unpublished, `publish / skip := true`): depends on
-    both `emitsh-core` and `emitsh-test`, using `scalatest` 3.2.20 in `Test` scope. Putting core's suites here avoids the sbt cyclic
-    project dependency between `emitsh-core` and `emitsh-test`.
+  - Suites live in `src/test` of these two modules, with `scalatest` 3.2.20 in
+    `Test` scope. A suite of core that needs the helpers of `emitsh-test` lives in
+    `emitsh-test/src/test`, because sbt refuses a cyclic dependency between the two.
   - `examples/*` (unpublished, `publish / skip := true`): five acceptance
     benchmark subprojects added in M2, M4, M5, M6, and M7.
 - **External verification tools & pinned CI images:**
@@ -97,12 +97,12 @@ harness, and verify the pinned CI shell matrix before writing compiler logic.
 
 - **Deliverables:**
   1. Create the non-cyclic `sbt 2.1.3` build (`emitsh-core`, `emitsh-test`,
-     unpublished `emitsh-core-tests`, and `examples/*` placeholders) with
+     and `examples/*` placeholders) with
      `organization`, `0.1.0-SNAPSHOT` version, `LICENSE`, and a minimal
      `README.md` stub. Verify zero third-party runtime dependencies in
      `emitsh-core` and only `emitsh-core` as a dependency of `emitsh-test`.
   2. Implement the external-package negative compile harness (`package
-     externalcaller`) in `emitsh-core-tests` invoking real `scalac` against
+     externalcaller`) in `emitsh-core/src/test` invoking real `scalac` against
      `emitsh-core`'s compiled classpath (`VR-1`).
   3. Implement `ShellMatrix.scala` in `emitsh-test` and configure GitHub
      Actions CI running all pinned legs (`VR-4`, `VR-5`, `NFR-1`):
@@ -115,7 +115,7 @@ harness, and verify the pinned CI shell matrix before writing compiler logic.
   4. Create initial stubs for `docs/refusals.md` and
      `docs/adr/0001-portability-targets.md`.
 - **Exit Criteria:**
-  - `sbt "emitshCore/compile" "emitshTest/compile" "emitshCoreTests/test"`
+  - `sbt testFull`
     passes on Scala `3.3.9` and current Scala 3 (`3.9.0`).
   - `sbt "show emitshCore/libraryDependencies"` lists only the Scala stdlib,
     and `sbt "show emitshTest/libraryDependencies"` lists only `emitsh-core`
@@ -159,7 +159,7 @@ rendering.
      (`AR-6`, `FR-29` declaration surface).
   6. Named top-level `export` facade in `package emitsh` (`NFR-3`).
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes inline `typeCheckErrors` negative
+  - `sbt testFull` passes inline `typeCheckErrors` negative
     tests (asserting failure and diagnostic substrings) covering: `PR-1` (bare
     `script: ()`), `Builder` target/capability subtyping (`summon[Builder[Bash32,
     Capability]]` and `summon[Builder[Posix2017, Mktemp]]` fail inside
@@ -212,7 +212,7 @@ single-file `scala-cli` ergonomics.
      a standalone `.scala` file with `import emitsh.*` compiling and executing
      a POSIX script, `NFR-3`).
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes unit, snapshot, and determinism tests
+  - `sbt testFull` passes unit, snapshot, and determinism tests
     for all M2 nodes, plus `externalcaller` negative tests proving `SR-3`
     forward references on `define` fail under real `scalac` and a positive
     `import emitsh.*` script using `define`/`cmd`/`run` compiles.
@@ -267,7 +267,7 @@ verification checks.
      - `ES017` (`ReadInPipeline`),
      - `ES018` (`InvalidRedirectFd`, `Fd.Custom` outside `0..9`).
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes unit, snapshot, determinism, and
+  - `sbt testFull` passes unit, snapshot, determinism, and
     multi-error accumulation tests covering all M3 AST nodes and all 10
     script-level error codes (`ES002`, `ES003`, `ES004`, `ES007`, `ES008`,
     `ES010` pipefail, `ES013`, `ES014`, `ES017`, `ES018`) with remediation hints.
@@ -319,7 +319,7 @@ Library Mode, isolated function testing, and the POSIX half of Benchmark 4.
      overlapping local names (`tmp`, `dir`) composed into a `POSIX.1-2017`
      script.
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes unit, error-accumulation, Library vs.
+  - `sbt testFull` passes unit, error-accumulation, Library vs.
     Standalone snapshot, and `ShRunner.runFn` tests for `ES001`, `ES005`,
     `ES006`, function cases of `ES003`/`ES004`/`ES007`/`ES010`/`ES013`/`ES014`,
     and `VR-1` capability-contravariance tests (`ShFn[Posix2017, Mktemp, ...]`
@@ -368,7 +368,7 @@ Benchmark 2.
   7. `examples/benchmark-flags-config/` (**Benchmark 2: CLI Flag-Parser &
      Config-Generator**).
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes unit, accumulation, and `VR-1` tests
+  - `sbt testFull` passes unit, accumulation, and `VR-1` tests
     for `PR-5` (`mktempDir` and custom `declareCapability` rejected without
     `withCaps`), `ES009`, `ES012` (fail-by-default and suppressed), `ES015`,
     `ES016`, `Trap` depth reset (`ES004`), `emitCommandGuard`, and
@@ -423,7 +423,7 @@ Benchmark 3, and the Bash half of Benchmark 4.
   6. Extend CI `scala-cli` smoke test to cover a single-file `Bash 3.2+`
      script (`import emitsh.*`, `import emitsh.bash32.*`).
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes dedicated unit, error-accumulation,
+  - `sbt testFull` passes dedicated unit, error-accumulation,
     and hint tests for all 23 `ErrorCode`s (`ES001`-`ES023`) and full `VR-1`
     negative suites for `PR-1`, `PR-3`, `PR-4`, `PR-5`, `SR-1`-`SR-11`, and
     `AR-6`.
@@ -465,7 +465,7 @@ adversarial input corpus across all pinned shells, and Benchmark 5.
      `.sh` script, inbound `source` + `externShFn` call, and `DiffRunner`
      migration verification.
 - **Exit Criteria:**
-  - `sbt "emitshCoreTests/test"` passes unit, snapshot, determinism, and
+  - `sbt testFull` passes unit, snapshot, determinism, and
     `VR-1` negative compile tests for `IR-2`/`IR-3` (proving `ExternShFn`
     cannot be passed to `Target.library` and respects `ReqT`/`ReqC`
     contravariance).
@@ -501,7 +501,7 @@ compile-time budgets and release packaging, and complete human sign-off for v1.
      the empirical portability basis for the target lattice and pinned CI
      shells.
   5. Finalize `README.md`, `LICENSE`, `organization`, and release versioning
-     in `build.sbt` (confirming `emitsh-core-tests` and `examples/*` have
+     in `build.sbt` (confirming `examples/*` have
      `publish / skip := true`).
   6. Automated `shfmt` post-processing parity gate in CI (`NFR-6`, with a
      pinned `shfmt`): format all five rendered benchmark scripts with
@@ -565,7 +565,7 @@ Section 1.2.)
 | **`FR-23`-`FR-27`** | **v1.1 (Deferred)** | Out of v1 scope (`Bash44` placeholder in M1; tracked in `docs/refusals.md` / `ARCHITECTURE.md` Section 9). |
 | **`IR-1`-`IR-4`** | **M7** (`IR-1` emit M4) | Automated (Library sourcing from legacy `.sh`, `externShFn`, `unsafeRawSh`, `DiffRunner`, Benchmark 5). |
 | **`VR-1`, `VR-2`, `VR-4`, `VR-5`, `VR-6`** | **M7** (setup M0, re-verified M8) | Automated (full negative suite, unit/determinism tests, `VR-4` CI matrix, `shellcheck`, `Adversarial` corpus). |
-| **`VR-7`** | **M2** | Automated (`HostAssert` unit tests in `emitsh-core-tests`). |
+| **`VR-7`** | **M2** | Automated (`HostAssert` unit tests in `emitsh-test/src/test`). |
 | **`NFR-1`** | **M8** (CI active M0) | **Automated + Human:** CI Scala `3.3.9` + `3.9.0` & zero-dep check + M8 Maintainer IDE Check (Metals/IntelliJ). |
 | **`NFR-2`** | **M8** (shells M2-M7) | **Automated + Human:** Clean-container `VR-4` execution with no JVM/runtime + M8 Maintainer Clean-Eject Inspection. |
 | **`NFR-3`** | **M8** (smoke test M2/M6) | **Automated + Human:** CI `scala-cli` POSIX & Bash 3.2+ smoke tests + M8 Maintainer Onboarding Review. |
@@ -579,7 +579,7 @@ Section 1.2.)
 
 | Milestone | Risk Hotspot | Prevention Rule |
 | :--- | :--- | :--- |
-| **M0** | Circular sbt dependency if `emitsh-core` tests depend on `emitsh-test` | Keep core's test suites in an unpublished `emitsh-core-tests` subproject depending on both `emitsh-core` and `emitsh-test`; keep `emitsh-test` free of third-party test-framework dependencies. |
+| **M0** | Circular sbt dependency if `emitsh-core` tests depend on `emitsh-test` | Keep the suites of core that need `emitsh-test` in `emitsh-test/src/test`, and the others in `emitsh-core/src/test`; keep `emitsh-test` free of third-party test-framework dependencies. |
 | **M1** | `inline` validator macros calling `private[emitsh]` constructors fail under Scala 3.3 LTS (no `@publicInBinary`) | Always return `opaque` validated tokens from macros and accept them in public DSL methods; verify immediately via `package externalcaller` tests. |
 | **M1** | Scala 3.3 LTS loses `T`/`C` inference on nested block combinators | Always place `(using b: Builder[T, C])` *before* `(body: Builder[T, C] ?=> Unit)`. |
 | **M3** | POSIX left-to-right redirection evaluation order (`>file 2>&1` vs. `2>&1 >file`) silently drifts if AST or renderer reorders redirects | Preserve exact redirection list order through AST and Stage 4, and verify both `SilencedCmd` and `MergedCmd` transitions with runtime stderr/stdout separation tests (`FR-8`). |
