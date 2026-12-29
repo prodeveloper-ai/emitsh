@@ -5,7 +5,7 @@ import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.{run as sh, *}
 import emitsh.bash32.*
-import emitsh.test.{ExecResult, Shell, ShellMatrix, ShRunner, TempDir}
+import emitsh.test.{ExecResult, HostAssert, Shell, ShellMatrix, ShRunner, TempDir}
 
 /** What only Bash has, run by every Bash of the matrix with values that break careless scripts. */
 class BashSuite extends AnyFunSuite, ParallelTestExecution:
@@ -212,6 +212,17 @@ class BashSuite extends AnyFunSuite, ParallelTestExecution:
         sh(printf("%s|", files.all))
       val result = ShRunner.runScript(bash(body), shell)
       assert(result.exitCode == 0 && result.stdout.split('|').sorted.toList == names.sorted, result)
+    }
+
+  inEveryBash("FR-21: bashSource0 is the file that holds the line, also in a library that a script reads"): shell =>
+    TempDir("emitsh source") { dir =>
+      val where   = Target.Bash32.shFn0[Str]("where")(sh(show(bashSource0)))
+      val library = Files.writeString(dir.resolve("a lib.sh"), HostAssert.assertCompiles(Target.Bash32.library(where)))
+      val reader  = Files.writeString(dir.resolve("reader.sh"), s"set -eu\n. '$library'\nwhere\n")
+      assert(ShRunner.runFile(reader.toString, shell, dir) == ExecResult(0, s"<$library>\n", ""))
+      def body: Body = { sh(show(bashSource0)); sh(where()) }
+      val script = Files.writeString(dir.resolve("a script.sh"), HostAssert.assertCompiles(bash(body)))
+      assert(ShRunner.runFile(script.toString, shell, dir) == ExecResult(0, s"<$script>\n" * 2, ""))
     }
 
   inEveryBash("FR-21: a sign tells that the commands of a process substitution have failed"): shell =>

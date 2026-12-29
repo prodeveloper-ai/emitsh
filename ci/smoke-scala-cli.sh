@@ -1,6 +1,7 @@
 #!/bin/sh
-# Publishes the core to a repository of its own, as a user would get it, and runs scripts written in a
-# single file against it with scala-cli, one for a POSIX shell and one for Bash, on both Scala versions.
+# Publishes the modules to a repository of their own, as a user would get them, and checks that they bring nothing along but the
+# Scala library. Then runs scripts written in a single file against the core with scala-cli, one for a POSIX shell and one for Bash,
+# on both Scala versions.
 #
 # Needs sbt, a JDK and scala-cli. Everything it writes is in target/smoke, which git ignores: no artifact
 # goes to ~/.ivy2, and no build server is left running.
@@ -15,7 +16,19 @@ version=$(sed -n 's|^//> using dep ai.prodeveloper::emitsh-core:||p' examples/si
 # Only the build for Scala 3.3 LTS: Scala 3.9 can read it, and the other way round it does not work.
 sbt --server "set ThisBuild / version := \"$version\"" \
   "set emitshCore / publishTo := Some(MavenCache(\"smoke\", file(\"$work/repository\")))" \
-  emitshCore/publish </dev/null
+  "set emitshTest / publishTo := Some(MavenCache(\"smoke\", file(\"$work/repository\")))" \
+  emitshCore/publish emitshTest/publish </dev/null
+
+# Prints what a user of a module gets along with it: the dependencies in its POM without those of its tests (NFR-1).
+dependencies() {
+  sed -n '/<dependency>/,/<\/dependency>/p' "$work/repository/ai/prodeveloper/$1/$version/$1-$version.pom" |
+    tr -d ' \n' | sed 's|</dependency>|&\n|g' | grep -v '<scope>test</scope>' |
+    sed 's|.*<artifactId>\(.*\)</artifactId>.*|\1|' | sort | tr '\n' ' '
+}
+[ "$(dependencies emitsh-core_3)" = 'scala3-library_3 ' ] && [ "$(dependencies emitsh-test_3)" = 'emitsh-core_3 scala3-library_3 ' ] || {
+  echo "a published module has a dependency that it must not have: $(dependencies emitsh-core_3), $(dependencies emitsh-test_3)" >&2
+  exit 1
+}
 
 # Copies, because scala-cli writes a folder of its own beside the source.
 cp examples/single-file/Greet.scala examples/single-file/Logs.scala "$work/"

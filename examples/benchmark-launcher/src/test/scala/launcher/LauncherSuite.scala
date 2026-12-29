@@ -7,7 +7,7 @@ import emitsh.test.{ExecResult, HostAssert, ShellCheck, ShellMatrix, ShRunner, S
 
 /** Benchmark 1 in every shell that a POSIX script must run in. */
 class LauncherSuite extends AnyFunSuite, ParallelTestExecution:
-  private val shell = HostAssert.assertCompiles(Launcher.script)
+  private val shell = ShRunner.shellText(Launcher.script)
   private val stubs = Map("claude" -> "echo started; exit 9")
   private val place = "my project *"
 

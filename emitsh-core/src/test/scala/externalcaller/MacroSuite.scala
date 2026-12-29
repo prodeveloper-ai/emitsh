@@ -78,6 +78,21 @@ class MacroSuite extends AnyFunSuite, CompileChecks:
     accepts("""IdentMacro.checkFnName[Posix2017]("done_all")""")
     accepts("""IdentMacro.checkVarName[Posix2017]("done")""")
 
+  test("SR-5: a function cannot take the name of any special builtin"):
+    refuses("""IdentMacro.checkFnName[Posix2017]("break")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("continue")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("eval")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("exec")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("exit")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("export")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("readonly")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("return")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("set")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("shift")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("times")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("trap")""")("a special builtin of POSIX")
+    refuses("""IdentMacro.checkFnName[Posix2017]("unset")""")("a special builtin of POSIX")
+
   test("a check reaches the literal through an inline method, as in the operations of the DSL"):
     accepts("""Target.Posix2017.script { define("ok", 1) }""")
     refuses("""Target.Posix2017.script { define("not ok", 1) }""")("\"not ok\" is not a valid shell variable name")

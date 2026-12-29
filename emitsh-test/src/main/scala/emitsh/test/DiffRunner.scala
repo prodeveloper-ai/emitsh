@@ -61,7 +61,7 @@ object DiffRunner:
       throw IllegalArgumentException(s"there is no file $file.")
     if beside.map(_.getFileName.toString).contains(name) then
       throw IllegalArgumentException(s"a file beside the script has its name, $name.")
-    val compiled = HostAssert.assertCompiles(migrated, config)
+    val compiled = ShRunner.shellText(migrated, config)
 
     // Without a blank in it, because an old script may write $0 without quotes.
     TempDir("emitsh-diff") { root =>

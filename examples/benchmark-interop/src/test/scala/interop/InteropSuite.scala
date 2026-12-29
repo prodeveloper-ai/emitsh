@@ -25,7 +25,7 @@ class InteropSuite extends AnyFunSuite, ParallelTestExecution:
   test("ShellCheck finds nothing in the script and the library"):
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-interop") { dir =>
-      val files = outputs.map((name, unit) => Files.writeString(dir.resolve(name), HostAssert.assertCompiles(unit)))
+      val files = outputs.map((name, unit) => Files.writeString(dir.resolve(name), ShRunner.shellText(unit)))
       val found = ShellCheck.check("sh", files*).get
       assert(found.exitCode == 0, found.stdout + found.stderr)
     }
@@ -71,7 +71,7 @@ class InteropSuite extends AnyFunSuite, ParallelTestExecution:
     test(s"IR-1: an old script reads the library and calls its function (${sh.id})"):
       TempDir("emitsh publish") { dir =>
         for name <- List("publish.sh", "log.sh") do copy(name, dir)
-        Files.writeString(dir.resolve("names.sh"), HostAssert.assertCompiles(Names.library))
+        Files.writeString(dir.resolve("names.sh"), ShRunner.shellText(Names.library))
         val work = Files.createDirectory(dir.resolve("work"))
         val out  = Files.createDirectory(work.resolve("out"))
         Files.writeString(work.resolve("r"), "total 5\n")

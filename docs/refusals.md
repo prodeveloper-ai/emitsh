@@ -1,10 +1,25 @@
 # Refusals and limits
 
 What emitsh deliberately does not do, and where its static guarantees stop (`NFR-5`).
-Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lists the ones planned for version 1.
+A refusal is an error of the Scala compiler, an exception while the script is built, or an error of `EmitSh.compile`, before any script exists.
+A limit is something that emitsh does not check or cannot change, so it stays with the author.
+What is deferred is not there yet, and may come in a later version.
 
 | Subject | Status | Reason |
 | :--- | :--- | :--- |
+| A target for `POSIX.1-2024` | deferred | Its `sh` has `pipefail`, `$'...'` and `read -d`, and the `sh` of current systems does not: dash 0.5.12-6 of Ubuntu 24.04 stops at `set -o pipefail`, and dash 0.5.12-12 of Debian 13 has no `$'...'` and no `read -d`. Write for `Target.Posix2017` or `Target.Bash32`. |
+| A target for Bash 4.4 with associative arrays, `mapfile -d ''`, `local -`, namerefs, `${v,,}`, `globstar` and a check of the version at the start | deferred | It is planned for version 1.1. Until then a script for `Target.Bash32` runs in newer versions of Bash too, without these features. |
+| An operation for `getopts` | deferred | `loopWhile(argCount > 0)` with `matchOn(arg[Str](1))` and `shift` reads short and long options, and has no hidden state such as `OPTIND`. |
+| A POSIX target with `local` or `pipefail` | refused | `local` differs from shell to shell, and dash 0.5.12-6 does not know `pipefail`. A function for `Target.Posix2017` has variables of its own by their names, `_pack_dir` for `dir` in `pack`. |
+| A target for Bash 4.3 | refused | It lacks `mapfile -d ''` and `local -`, and hardly any system has it without having 4.4 as well. |
+| Brace expansion such as `{a,b}` | refused | POSIX does not have it. `cmd("mkdir", "{a,b}")` passes on the text as it is. Use a list of Scala: `cmd("mkdir", List("a", "b").map(x => ...)*)`. |
+| Translating any Scala program to shell, a runtime that scripts need on the host, and tools of Unix written anew in Scala | refused | A generated script is ordinary shell and needs only its shell and the programs that it calls. |
+| A construct of Bash, such as an array, `[[ ... ]]`, `$'...'`, `<<<` or `<(...)`, in a script or a function for `Target.Posix2017` | refused | Not every `sh` has it, and emitsh does not write a long replacement in its place. Write for `Target.Bash32`. |
+| A function or a library for `Target.Bash32` in a script for `Target.Posix2017` | refused | It would need Bash. The other way round it works. |
+| `ProtectiveOptions(pipefail = Some(true))` for `Target.Posix2017` | refused | dash 0.5.12-6 stops with an error at it. |
+| `mktempDir`, or a function that needs a program declared with `declareCapability`, on a target without that capability | refused | The host may not have the program. Write `Target.Posix2017.withCaps(Caps.mktemp)`, so that the header of the script names it. |
+| `cmd("timeout", ...)` and any other plain command | limit | emitsh does not know whether the host has the program or its options, and asks for no capability. Declare one with `declareCapability`, or switch on `emitCommandGuard`. |
+| `cmd("test", a, "-nt", b)`, also with `-ot`, `-ef`, `<` or `>`, and `cmd("shopt", "-s", "globstar")` | limit | POSIX does not have the first ones, and Bash 3.2 not the last one. emitsh has no operation for them, and does not notice them in a plain command. |
 | A script or a shell function written inside another script, function or block | refused | An operation that the inner target refuses would reach the outer script in silence. Define each one outside, as a `val` or a `def` of its own. |
 | `ls \| grep && pwd` without parentheses | refused | Scala binds `&&` tighter than `\|`, and the shell the other way round. Write `(ls \| grep) && pwd`. |
 | The type of what a command prints | limit | In `typedCmd[A]`, `A` is the author's claim, and emitsh does not verify it. `Num` is refused, because Bash would run commands in the text. |
@@ -12,8 +27,14 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | `typedLit` with an opaque type, inside the scope that defines it | limit | Inside that scope Scala sees `opaque type Tag <: Str = Str` as `Str`, which `typedLit` refuses. Call it from outside the scope. |
 | `null` passed as a `Builder` | limit | Scala allows it, and it defeats the checks of the target and its capabilities. An operation that writes a statement fails on it when the script is built. |
 | Variables that the shell sets for its own use, such as `RANDOM`, `PWD` and `_` | refused | The shell may replace the value that a script assigns, in at least one shell of the targets. |
+| A read-only variable of Bash, such as `UID`, `PPID` or `SHELLOPTS`, as a variable of the script | refused | Assigning it fails in Bash, which is also the `sh` of macOS. |
+| The name of a variable, a function or a `Namespace` that is no literal, or no name for the shell | refused | It is checked while the Scala code compiles. |
+| A name that starts with `_emitsh_`, and `emitsh` or `emitsh_...` for a function or a `Namespace` | refused | These names belong to the code that emitsh generates. |
+| A function with the name of a reserved word or a special builtin, such as `time` or `export`, or `local`, `declare`, `typeset`, `source` and `command_not_found_handle` | refused | The shell would not call it, or would call it for every command that it does not find. |
 | `arg[Num]`, `envVar[Num]` and `typedCmd[Num]` | refused | Bash evaluates a text that it calculates with: with `n[$(id)]` as the first argument, `$((n + $1))` runs `id`, also in `bash --posix`. Read the value as `Str`, and check it in the script with `parseNum(...) orElse exit(1)` or `orDefault 4`. |
 | `arg[Silent]` and `envVar[Silent]` | refused | `Silent` is said of a command that prints nothing. |
+| `arg(0)` | refused | Arguments are counted from 1. Write `scriptPath`. |
+| `typedLit` for `Num`, `Path` or `Silent` | refused | A text would get a guarantee that nobody has checked. Write a number, or `path("...")`. |
 | A number with leading zeros or a plus sign, in `parseNum` | refused | The shell reads `010` as 8, and `08` is an error. `parseNum` takes `0`, or digits that do not start with 0, with or without one `-` before them. |
 | The size of a number | limit | `parseNum` checks the digits and not the size, and arithmetic of the shell has 64 bits. A result that is too large wraps around in every shell. For a text of 20 digits in a variable Bash and BusyBox calculate with another number, and dash stops with an error. |
 | `parseNum` that fails because its capture failed | limit | The fallback runs, but `$?` is 0 there. To act on the exit status, give the capture to a variable with a fallback of its own first. |
@@ -40,6 +61,8 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | A Scala `val` that holds an expression, after a variable in it changed | limit | An expression is evaluated where it is used, not where it is written: after `val next = i + 1; i := 10`, `next` is 11. `define` keeps the value of that moment. |
 | `exit` with a negative number that is known only at run time | limit | dash and BusyBox stop with an error and status 2, and Bash wraps the number: -1 is 255. BusyBox also refuses `-0`, which `parseNum` accepts. |
 | `exit(n)` with a number above 255 that is known only at run time | limit | The shell keeps the last 8 bits, so 256 and 512 are 0, which means success. Check the number before, or exit with a number that is written in the script. |
+| An exit status outside 0 to 255 that Scala knows | refused | The shell has no such status. A literal is refused while the Scala code compiles, and a number that Scala calculates when the script is compiled. |
+| A statement after `exit`, `returnCode`, `breakLoop()` or `continueLoop()` in the same block | refused | It would never run. |
 | `scriptPath` of a script started through a link to the file | limit | `$0` is the path of the link, so `dirname(scriptPath)` is the folder of the link. A link to a folder above the script is resolved by `cd(...) && pwd()`. |
 | `scriptPath` of a script started as `bash name.sh` and found on PATH | limit | `$0` is `name.sh`, so `dirname(scriptPath)` is the directory of the caller. |
 | `commandCheck` with a path | refused | `command -v /tmp` succeeds in dash and BusyBox, although a directory cannot run. Write `cmd("test", "-f", file) && cmd("test", "-x", file)`. A name that is a path only at run time is not noticed. |
@@ -49,6 +72,8 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | A `withEnv` value that reads a name set earlier on the same command | refused | In `HOME=/x CFG="$HOME/c" cmd`, dash, BusyBox and Bash 5.2 read the new HOME, and Bash 3.2 the old one. The same goes for any capture after an earlier name, whose commands would run with that name set. |
 | A here-document that reads a name which `withEnv` sets on the same command | refused | Bash 3.2 puts the new value into the text, and the other shells the old one. The same goes for a capture in any redirection of such a command, whose programs would get the new value in Bash 3.2. Give the text to a variable with `define` first. A file name that reads the variable is fine. |
 | `withEnv` with a special builtin whose name is known only at run time | limit | dash, BusyBox and `bash --posix` keep the variable for the rest of the script. For a name that is written in the script, `command` is put before it. |
+| `withEnv` for `cmd("builtin", ...)` | refused | In `bash --posix` the script would keep the value. Leave out `builtin`. |
+| A process substitution on a command with `withEnv` | refused | In Bash 3.2 the commands inside would get the variable as well. Put the command into a `group` that has the redirection. |
 | An expression of thousands of nested operations | refused | The compiler follows the nesting on its stack. Split it with `define`. |
 | `run(a && b)` under `set -e` | limit | The shell does not stop when `a` fails, because `a` is a condition there. Write `run(a)` and `run(b)`. |
 | Newlines at the end of a captured text | limit | `$(...)` drops them in every shell, so the path of a directory whose name ends with a newline is lost. |
@@ -60,8 +85,12 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | A `define` or another statement in the condition of `when`, `elif` or a loop | refused | It would run once, before the condition is asked for the first time. Write it before, and in a loop give the variable its next value in the body with `:=`. |
 | `break` and `continue` in a subshell inside a loop | refused | A subshell is a copy of the shell and cannot leave a loop outside of it. |
 | `returnCode` outside of a function, or in a subshell in a function | refused | The shells do not agree on what `return` does there, and in a subshell it would not end the function. Write `exit`. |
+| `breakLoop()`, `continueLoop()` or `returnCode` in a trap, and `shift` or `setArgs` there | refused | The trap runs wherever the script is when the signal comes. Set a variable in the trap, and ask for it in the script. |
+| `breakLoop()` in a function for a loop around its call | refused | A function gives back a status: `returnCode(1)`, and at the call `when(!succeeds(f()))(breakLoop())`. |
+| `breakLoop(n)` or `continueLoop(n)` with more loops than there are | refused | The shells do not agree on what it does. |
 | A `matchOn` in which no branch matches | limit | The script goes on without a word, as in the shell. Write a last branch for `glob("*")`. |
 | `[^abc]` in `glob` | refused | dash takes `^` for a character. Write `[!abc]`. |
+| A `[` without its `]` in `glob`, and classes such as `[[=e=]]` or `[[.hyphen.]]` | refused | The shells do not agree on the first, and the others depend on the locale. Write `lit("[")` for the character. |
 | `?`, sets and `length` for characters outside ASCII | limit | dash counts bytes, so `é` is two characters there. What a range such as `[a-z]` holds depends on the locale. |
 | `strip` methods and `length` on an argument that is not set | limit | Bash 3.2 gives an empty text, and 0 for the length, and the other shells end the script. For the `strip` methods the same goes for a variable of the environment. Give the value to a variable with `define` first. |
 | `assignDefault` in a capture, a pipe, a background job, a redirection or a here-document | limit | The value is right there, but the variable may stay as it was. Evaluate it in the script itself: `run(cmd(":", v.assignDefault("x")))`. |
@@ -70,20 +99,24 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | A redirection of a compound statement that fails | limit | The statement does not run. dash and Bash 5.2 end the script under `set -e`, and BusyBox and Bash 3.2 go on. Where it matters, open the file with `execRedirects(Redirect.read(3, file))`, which ends the script everywhere, and give the statement `Redirect.duplicateInput(0, 3)`. A `subshell` ends the script in every shell. `execRedirects` ends it under `set -e` only: without that, Bash goes on, except as `bash --posix`. |
 | `readLine` in a pipe, a capture, a background job or a process substitution | refused | These run in copies of the shell, so the script would not get the line. Give the text to a variable, and read it from a here-document. |
 | `loopWhile(succeeds(readLine(line).stdinFrom(file)))` | refused | The shell opens the file again at every turn, and reads its first line for ever. Give the redirection to the loop, for a terminal too. `loopUntil` with such a condition is accepted: it waits until the file has a line. |
+| A capture in a redirection of a command with `withEnv`, and a here-document of `readLine` that reads `IFS` | refused | Bash 3.2 sets the variables of the command first. Give the text to a variable. |
 | `readLine` at a last line without a newline | limit | It fails there although the variable holds the line, as `read` does. `whileRead` and `defineRead` take such a line. With `readLine`, write `succeeds(readLine(line)) \|\| nonEmpty(line)`. |
 | `whileRead` over a here-document of an empty text | limit | A here-document always ends with a newline, so the body runs once, with an empty line. Write the loop inside `when(nonEmpty(text))`. |
 | `whileRead` when the input can no longer be read, as when the body closes it | limit | Bash prints an error and keeps the text of the variable, so the loop repeats the last line without end. The other shells end the loop. Read from a file descriptor that the body leaves alone. |
 | `defineRead` when there is no line left | limit | The script ends under `set -e`, without a message. Write `define("line", "")` and `run(readLine(line) \|\| ...)` to handle it. |
 | A command in the body of `whileRead` that reads standard input, such as `ssh` | limit | It takes lines away from the loop. Give it `.stdinFrom(path("/dev/null"))`. |
 | A here-document in a capture with a quote, a parenthesis, a backtick or a backslash in its text | refused | Bash 3.2 cannot find the end of such a capture. Give the text to a variable first; the value of a variable can hold anything. |
+| A here-document with a line that is its delimiter | refused | The shell would end the text there. Choose another delimiter. For a line that only the value of a variable has, there is no such danger. |
 | A here-document with values that has the character U+0001, or a double quote in a default, in its text | refused | Bash 3.2 drops the first and reads the second in another way. Give the text to a variable first. |
 | Variables that change in a `subshell` | limit | The changes end with it. A `group` keeps them. |
 | A background job that fails | limit | The script does not notice before `waitFor(job)`. A job that nothing waits for fails in silence. |
 | `waitFor(job)` in a subshell, for a job from outside of it | refused | Only the shell that started a job can wait for it, and a subshell gets status 127. Wait outside of it. For `cmd("wait", job)` in a subshell, a capture or a pipe this is not noticed. |
 | `allArgs` without arguments, in shells older than those we test | limit | `"$@"` fails there under `set -u` when the script has no arguments. dash, BusyBox and Bash from 3.2.57 on, which we test, take it. |
 | `shift` with fewer arguments than its count | limit | The script ends under `set -e`; without it, BusyBox and Bash go on in silence. Compare with `argCount` first. |
+| `shift` with a negative number that Scala knows | refused | No shell can do it. |
 | `unsetEnv` for a variable of the script | refused | Such a variable always has a value. Assign an empty text. |
 | A variable that nothing reads | limit | It is left out of the script if giving it its value does nothing else. If a program reads it from the environment, write `exportVar`. `CompileConfig.deadCodeElimination = Some(false)` keeps all of them. |
+| A variable that nothing uses, with `CompileConfig.failOnUnusedPureVars = true` | refused | The author has asked for it. Remove the variable, or write `exportVar` if a program reads it. |
 | Two variables of one name in a script | refused | The shell has one variable of that name, in nested blocks as well, so a text could take the place of a number. Assign with `:=`, or choose another name. |
 | `envVar[A]("X")` after the script has defined its own `X` | refused | It would read the variable of the script. Use the variable that `define` gave back, or save the value of the environment under another name first. To assign, export or remove `envVar[A]("X")` in such a script is refused too, in either order. |
 | A variable that is used after the block that defines it, or in another script | refused | The block may not have run, and the shell would then take the value from the environment. Define the variable before the block, and assign it inside with `:=`. |
@@ -107,6 +140,7 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | `source`, `unsafeRawSh` or an `externShFn` in the fallback of `parseNum` | refused | If it divides by zero, plain Bash leaves the whole fallback and goes on, with a text in the place of the number. Put it into a `subshell`. |
 | `source(path("lib.sh"))` | limit | It reads `./lib.sh` in the current folder, and never looks in `PATH` as the shell does with a bare name. To read a file beside the script, define `dir` with `capture(dirname(scriptPath)) orElse exit(1)`, and write `source(dir / "lib.sh")`. |
 | `source` with a path that is put together without a written slash | refused | The shell would look for it in `PATH`. Write the folder, or give the path to a variable with `define`. |
+| `source` with an empty path, or one that ends with a slash | refused | It names no file, and dash and BusyBox would read nothing without a word. |
 | `source` with a missing file, or one that is no valid shell code | limit | dash, BusyBox and `bash --posix` end the script, also in a condition. Plain Bash fails with status 1, which ends the script under `set -e` outside of a condition. Ask with `when(isFile(file))` first. |
 | `source` with the path of a folder that is known only at run time | limit | dash and BusyBox read nothing and succeed. |
 | `source` with a path from outside that starts with a dash and has a slash, such as `-x/lib.sh` | limit | The shell takes it for an option, and fails. |
@@ -117,6 +151,7 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | The types and the target of an `externShFn` | limit | What it takes, prints and needs is the author's claim. `Num` is refused as what it prints. If there is no such function when the script runs, the call fails with status 127, which a condition takes for "no". `emitCommandGuard` does not look for it. |
 | An `externShFn` in a library's list of functions | refused | The library does not hold it. Write a `shFn` that calls it. |
 | An `externShFn` with the name of a function of the script, or `cmd` with the name of an `externShFn` | refused | The shell knows one function of a name. |
+| A function in raw code with the name of a function of the script, or of a command that emitsh writes, such as `cd` | refused | The shell would run it in place of the other. |
 | A raw text that does not end, such as `unsafeRawSh("echo 'a")` | refused | An open quote, here-document, `$(` or `if`, or a backslash at the end, would take in the lines after it. |
 | Raw code that the shells read in different ways, such as `$'a\'b'`, quotes inside `"${x#...}"`, nested backticks, `$[1+2]`, or a here-document inside `$(...)` | refused | One of them could look for the end in the lines after it. The message says what to write instead. Code that needs such a form can stand in a file, for `source`. |
 | `alias` in raw code or in `cmd` | refused | It changes what later lines mean, also those that emitsh writes. Write a function. |
@@ -136,7 +171,9 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | `null`, unchecked casts, and matches such as `case x: Var[Num]` | limit | Scala erases the type of a variable when the program runs, so such a match takes a `Var[Str]` too. A type member with impossible bounds, as `type T >: Str <: Num` in an object that is `null`, does the same without a warning. Match on `Var[?]`, and pass the typed value along. |
 | A failing test assertion that compares expressions | limit | Test frameworks print both sides, and an expression has no text, so the report shows the exception of its `toString`. Compare compiled scripts, with `HostAssert.assertSnapshot`. |
 | `withEnv` with a name such as `UID` or `GROUPS` | refused | Bash fails on it, or does not pass the value to the command. |
+| A program that BusyBox has built in, such as `dirname` or `mktemp`, on Alpine | limit | Some builds of BusyBox run their own and never look in `PATH`. `emitCommandGuard` and `commandCheck` find it there without a file, and it may lack options of the program of the same name. |
 | A stub for a builtin, in `ShRunner` | refused | The shell never looks for it on PATH, and the test would run the real command. |
+| `ShRunner` and a stub for a program that BusyBox has built in | refused | The stub would not run. Use another shell for this test, or a stub for a program that BusyBox does not have. |
 | A function that fails in the middle | limit | A function succeeds only when each of its statements does. So `run(a && b)` ends a function also when `a` fails, although a script goes on there. Ask with `when(succeeds(a))` if the failure of `a` is an answer. This holds with `errexit = false` too. |
 | Two different functions of one name | refused | The shell would know only the last one. Give each library a prefix, `given Namespace = Namespace("git")`. If a `def` in Scala makes several functions of one name, pass what differs between them as an argument of the shell function. |
 | Two libraries in files of their own, read by one script, with different helpers of one name | limit | The shell keeps the helper that it read last, also for the first library. Private helpers are in the file too, so give each library a `Namespace`. In one emitsh script this is refused. |
@@ -149,9 +186,12 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | `cmd("deploy")` in a script that has a function `deploy` | refused | The shell would run the function. Call the function, rename it, or write `cmd("command", "deploy", ...)`. A name that is known only at run time, and a program that runs another one, are not noticed. |
 | Variables of the script in a function, and those of a function outside of it | refused | Give the value to the function as an argument, and take back what it prints with `capture(f())`. For `envVar` with the name of a variable of the script the same goes, in the function and in either order. |
 | `arg(2)`, `argCount` and `allArgs` in a function that takes no such argument | refused | They are the arguments of the function and not those of the script. Give the function a parameter, or take any number of texts with `shFnVarargs`. |
+| A parameter of a function outside of that function | refused | `$1` is another argument there. A function gives a value back by printing it. |
 | `shift` and `setArgs` in a function with parameters | refused | A parameter is `$1`, so another text would take its place, also that of a number. In `shFnVarargs`, `shFnVarargs1` and `shFnVarargs2` they are allowed. |
 | `exportVar` for a variable of a function | refused | The variable `dir` of `pack` is `_pack_dir` in the shell, and programs would get that name; one of a Bash function ends with the call. Use `withEnv("dir", dir)`, or assign and export `envVar[Str]("dir")`. |
 | `_pack_dir` as a name of your own, when a function `pack` has a variable `dir` | refused | It would be the same variable. |
+| `cmd("export", str"x=${capture(...).unsafeInline}")`, also with `readonly`, `local`, `declare` or `typeset` | refused | The status would be that of `export`, so a failed capture goes unnoticed. Write `define` and then `exportVar`. |
+| A Bash function that starts with `defineLastStatus` and has a loop that does the same | refused | `local` sets `$?` to 0, so one of the two would be lost. Save the status before the loop. |
 | The type of what a function prints | limit | In `shFn1[Path, Path]`, the second type is the author's claim, and emitsh does not verify it. `Num` is refused; check the text with `parseNum(capture(f()))`. |
 | A parameter of the type `Num` in a function that a library exports | refused | Another shell script can pass any text, which Bash would evaluate. Take a `Str`, and check it with `parseNum(text) orElse returnCode(2)`. |
 | A library whose caller has no `set -u` | limit | An argument or a variable of the environment that is not set is an empty text there. Check it with `nonEmpty`. |
@@ -161,6 +201,9 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | A function that ends the script, as the fallback of `parseNum` | refused | emitsh does not know that the function never comes back. Write `exit` or `returnCode` after the call. |
 | `mktempDir` in a loop, or in a function that is called more than once, for `Target.Posix2017` | refused | A shell without arrays cannot remember all the folders, so some would stay. Make one folder in the script itself, and names inside it: `tmp / "part"`. A function gets the folder as an argument. |
 | `mktempDir` in a trap | refused | The trap can run while the script makes another folder, and the two would be confused. Make the folder in the script itself. |
+| Two calls of `mktempDir` with one prefix | refused | Both would make the variable `tmp_` and the prefix. Give each folder a prefix of its own. |
+| `mktempDir` with a prefix that has other characters than letters and digits of ASCII, `.`, `_` and `-` | refused | It could name another folder. Where the folder goes is said by `TMPDIR`. |
+| A capability of your own with the id of one of emitsh, such as `mktemp` | refused | The header of the script would not say which of the two it means. |
 | `mktempDir` in a subshell, a capture, a pipe, a background job or a process substitution | refused | The script would not know the folder and not remove it. Make it before, and use the variable inside. |
 | Traps and `mktempDir` in a library | refused | They would replace the traps of the script that reads the library. Let the caller set the trap, or give the function a folder. |
 | `onTrap` for `EXIT`, `HUP`, `INT` or `TERM` beside `mktempDir` | refused | The script needs these traps itself, to remove the folder. Put files that must go at the end into the folder. |
@@ -198,6 +241,9 @@ Each milestone adds the entries it makes true; `ARCHITECTURE.md`, section 9, lis
 | `array(-1)` | refused | Bash 3.2 has no such element, and Bash 5.2 takes the last one. Write `array(array.length - 1)`. An index that is negative only when the script runs is not noticed. |
 | The characters U+0001 and U+007F in an element that is written in `defineArray` or `append` | refused | Bash 3.2 doubles them. Give the text to a variable first. |
 | `matchesRegex` with a regular expression that is not valid | limit | It counts as "no match", without a message. What is valid depends on the C library of the machine. |
+| A regular expression that is written in place, as in `matchesRegex("a+")` | refused | Bash reads quotes in it in different ways. Give it to a variable with `define` first. |
+| `ansiC` with `\u`, a NUL, or a backslash before another character than those that Bash knows | refused | Bash 3.2 reads them in another way. Write the character itself, and `\\` for a backslash. |
+| `ansiC` with a byte outside of ASCII, in a here-document or in `orDefault` and the like | refused | Bash does not know these quotes there. Give the text to a variable first. |
 | An index or a name of a variable from outside in `cmd("read", ...)`, `printf -v`, `unset`, `declare`, `readonly` and the like | refused | Bash calculates the index in `x[$(id)]` and runs `id`. Write the name in the script. |
 | A variable of a Bash function with a name that a called function, a trap or a program needs | refused | Bash looks for a name in the function that runs, then in the one that called it, so they would find the wrong variable. Choose another name. |
 | A trap in a Bash function that uses variables of the function | refused | The trap can run after the function has ended, when they are gone. Set the trap in the script itself. |

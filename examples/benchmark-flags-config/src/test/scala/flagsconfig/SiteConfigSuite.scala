@@ -46,7 +46,7 @@ class SiteConfigSuite extends AnyFunSuite, ParallelTestExecution:
   test("ShellCheck finds nothing in the script"):
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-site") { dir =>
-      val file  = Files.writeString(dir.resolve("site-config.sh"), HostAssert.assertCompiles(script))
+      val file  = Files.writeString(dir.resolve("site-config.sh"), ShRunner.shellText(script))
       val found = ShellCheck.check("sh", file).get
       assert(found.exitCode == 0, found.stdout + found.stderr)
     }

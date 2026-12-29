@@ -30,7 +30,7 @@ class BackupSuite extends AnyFunSuite, ParallelTestExecution:
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-demo") { dir =>
       for (dialect, units) <- outputs.groupBy((name, _) => if name == "backup-all.sh" then "bash" else "sh") do
-        val files = units.map((name, unit) => Files.writeString(dir.resolve(name), HostAssert.assertCompiles(unit)))
+        val files = units.map((name, unit) => Files.writeString(dir.resolve(name), ShRunner.shellText(unit)))
         val found = ShellCheck.check(dialect, files*).get
         assert(found.exitCode == 0, found.stdout + found.stderr)
     }
@@ -121,7 +121,7 @@ class BackupSuite extends AnyFunSuite, ParallelTestExecution:
     test(s"a shell script without emitsh uses both libraries (${sh.id})"):
       places { (source, target) =>
         TempDir("emitsh caller") { dir =>
-          for (name, unit) <- outputs do Files.writeString(dir.resolve(name), HostAssert.assertCompiles(unit))
+          for (name, unit) <- outputs do Files.writeString(dir.resolve(name), ShRunner.shellText(unit))
           val caller = Files.writeString(
             dir.resolve("caller.sh"),
             """. ./archive.sh

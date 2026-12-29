@@ -36,6 +36,16 @@ jobs:
       - uses: VirtusLab/scala-cli-setup@v1
         with: { scala-cli-version: 1.18.0, jvm: '' }
       - run: ci/smoke-scala-cli.sh
+  # Prints the times for a person to look at, and refuses none.
+  compile-times:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }  # the version comes from the tags
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: sbt/setup-sbt@v1
+      - run: ci/compile-times.sh
   # The stock Bash 3.2.57 of macOS, which no container has.
   macos-bash:
     runs-on: macos-latest

@@ -1628,6 +1628,10 @@ Key Stage 4 rendering invariants (`CR-6`):
     belongs to the script, and a test that fails ends its script.
   - `runFile(file, shell, cwd, args, env, stdin, stubs): ExecResult` runs a script
     file by the path its caller writes, which the script sees as `$0`.
+  - `shellText(unit, config)` is the text that all of these run, for a test that writes
+    a file itself: the compiled script, or what shfmt makes of it when
+    `EMITSH_SHFMT_IMAGE` names an image. `ci/run-matrix.sh` runs the benchmarks a
+    second time in this way (`NFR-6`).
   - `writeProgram(file, text)` writes an executable file while no process of the
     test run starts, because Linux refuses to run a file that a process just
     started by another thread still holds open for writing.
@@ -1703,7 +1707,10 @@ reason each negative snippet asserts a diagnostic substring.
 
 ### 8.3 Pinned Multi-Shell CI Matrix & `ShellCheck` (`VR-4`, `VR-5`)
 
-CI runs three pinned container/runner legs plus supplementary `shellcheck`:
+`ci/run-matrix.sh` runs the suites in the pinned containers of `ci/shells.tsv`, with
+supplementary `shellcheck`. The GitHub workflow runs the same script, and has a job for
+the Bash of macOS; it starts by hand only, and until it has run there the macOS legs
+below are open:
 
 | Target Tier | Pinned CI Shells (Primary Oracle) | Secondary Hygiene |
 | :--- | :--- | :--- |

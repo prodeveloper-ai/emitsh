@@ -55,7 +55,7 @@ class PackReleaseSuite extends AnyFunSuite, ParallelTestExecution:
   test("ShellCheck finds nothing in the script"):
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-release") { dir =>
-      val file  = Files.writeString(dir.resolve("pack-release.sh"), HostAssert.assertCompiles(script))
+      val file  = Files.writeString(dir.resolve("pack-release.sh"), ShRunner.shellText(script))
       val found = ShellCheck.check("bash", file).get
       assert(found.exitCode == 0, found.stdout + found.stderr)
     }

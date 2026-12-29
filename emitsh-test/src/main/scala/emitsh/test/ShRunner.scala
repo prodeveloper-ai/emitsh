@@ -3,7 +3,7 @@ package emitsh.test
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import emitsh.ast.{AndOr, ArgItem, FnDef, Pipeline, ScopeId, Script, Stmt}
+import emitsh.ast.{AndOr, ArgItem, CompilationUnit, FnDef, Pipeline, ScopeId, Script, Stmt}
 import emitsh.compiler.{CompileConfig, Render}
 import emitsh.dsl.ShFn
 import emitsh.target.{Capability, ShellTarget, Target}
@@ -17,6 +17,13 @@ import emitsh.target.{Capability, ShellTarget, Target}
   * test would run the real command in silence.
   */
 object ShRunner:
+  /** The text of a script or a library as the tests run it, for a test that writes the file itself: what it compiles to. When the
+    * environment variable `EMITSH_SHFMT_IMAGE` names a container image of shfmt, it is what shfmt makes of that. A test that compares
+    * the text itself takes it from [[HostAssert.assertCompiles]], which never changes it.
+    */
+  def shellText(unit: CompilationUnit[?, ?], config: CompileConfig = CompileConfig.default): String =
+    Shfmt(unit, HostAssert.assertCompiles(unit, config))
+
   /** Compiles a script and runs it in a new empty directory. */
   def runScript(
       script: Script[?, ?],
@@ -28,7 +35,7 @@ object ShRunner:
       config: CompileConfig = CompileConfig.default,
   ): ExecResult =
     TempDir("emitsh run") { dir =>
-      val file = write(dir.resolve("script.sh"), HostAssert.assertCompiles(script, config))
+      val file = write(dir.resolve("script.sh"), shellText(script, config))
       runFile(file.toString, shell, Files.createDirectory(dir.resolve("work")), args, env, stdin, stubs)
     }
 
@@ -51,7 +58,7 @@ object ShRunner:
       config: CompileConfig = CompileConfig.default,
   )(during: Running => Unit): ExecResult =
     TempDir("emitsh run") { dir =>
-      val file = write(dir.resolve("script.sh"), HostAssert.assertCompiles(script, config))
+      val file = write(dir.resolve("script.sh"), shellText(script, config))
       val work = Files.createDirectory(dir.resolve("work"))
       withStubs(stubs, shell, env)(shell.runWhile(file.toString :: args, work, _, stdin)(during))
     }
