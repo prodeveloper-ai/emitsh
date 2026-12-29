@@ -1,0 +1,8 @@
+# The pinned shells of VR-4, tab-separated: id, tiers, service, image, program, version, version probe
+# (a sh command line). Rows with the same service share one container.
+dash-ubuntu	posix-2017	ubuntu	docker.io/library/ubuntu@sha256:496754492fb28b4d3049432f2ca787449331e23fb14f0dd3fffea86bf5a93eb4	dash	0.5.12-6ubuntu5	dpkg-query -W -f='${Version}' dash
+dash-debian	posix-2017	debian	docker.io/library/debian@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6	dash	0.5.12-12	dpkg-query -W -f='${Version}' dash
+busybox	posix-2017	alpine	docker.io/library/alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b	busybox sh	v1.37.0	busybox | head -n 1 | cut -d ' ' -f 2
+bash32-posix	posix-2017	bash32	docker.io/library/bash@sha256:8b6a3bb9383d4d1daf1f5e637c0a956c1f6e59552935f15d0deaa5618ee504db	bash --posix	3.2.57(1)-release	bash -c 'echo $BASH_VERSION'
+bash32	bash-3.2+	bash32	docker.io/library/bash@sha256:8b6a3bb9383d4d1daf1f5e637c0a956c1f6e59552935f15d0deaa5618ee504db	bash	3.2.57(1)-release	bash -c 'echo $BASH_VERSION'
+bash52	bash-3.2+	bash52	docker.io/library/bash@sha256:95a86a894f58d90939fa69fdcb7a0a1a44c5acdc1ddf0d8e86d3200be108e65d	bash	5.2.37(1)-release	bash -c 'echo $BASH_VERSION'
