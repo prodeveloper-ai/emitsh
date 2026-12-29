@@ -8,6 +8,8 @@ Helpers for testing scripts: compile one and check its text or its errors, or ru
 
 **Where to start reading:** [HostAssert.scala](src/main/scala/emitsh/test/HostAssert.scala) for checks without a shell, then [ShRunner.scala](src/main/scala/emitsh/test/ShRunner.scala) for running scripts.
 [Running.scala](src/main/scala/emitsh/test/Running.scala) sends them signals.
+[DiffRunner.scala](src/main/scala/emitsh/test/DiffRunner.scala) compares an old script with the one that takes its place.
+[Adversarial.scala](src/main/scala/emitsh/test/Adversarial.scala) has the names and texts that break careless scripts.
 [LauncherSuite.scala](../examples/benchmark-launcher/src/test/scala/launcher/LauncherSuite.scala) uses both.
 
 **Tests:** package `emitsh.test` tests the helpers.

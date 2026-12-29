@@ -5,6 +5,7 @@ import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Comparator
 import java.util.concurrent.TimeUnit
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import emitsh.ast.Signal
 
@@ -43,12 +44,18 @@ private[test] object Exec:
         .redirectError(err.toFile)
       env.foreach((name, value) => builder.environment().put(name, value))
       val process = synchronized(builder.start())
+      // What the command has started would go on without it, and write into a folder that is about to be deleted.
+      def end(): Unit =
+        val all = process.toHandle :: process.descendants.iterator.asScala.toList
+        all.foreach(one => { val _ = one.destroyForcibly() })
+        val _ = process.waitFor()
       def send(signal: String): Unit =
         val _ = run(List("kill", s"-$signal", process.pid.toString), cwd, Map.empty, "")
       try
         during(Running(
           List(out, err),
           () => process.isAlive,
+          () => Some(process.pid),
           (signal, to) =>
             if signal == Signal.QUIT then
               throw IllegalArgumentException(
@@ -64,10 +71,10 @@ private[test] object Exec:
         ))
       catch
         case failure: Throwable =>
-          process.destroyForcibly().waitFor()
+          end()
           throw failure
       if !process.waitFor(TimeLimitSeconds, TimeUnit.SECONDS) then
-        process.destroyForcibly().waitFor()
+        end()
         throw AssertionError(s"no end after $TimeLimitSeconds s: ${command.mkString(" ")}")
       ExecResult(process.exitValue(), String(Files.readAllBytes(out), UTF_8), String(Files.readAllBytes(err), UTF_8))
     }

@@ -48,7 +48,7 @@ object ShFn:
   object Passed:
     given passed[V, A <: Str](using word: WordOf[V, A]): Passed[V, A] = new Passed(word)
 
-  private def one[V, A <: Str](value: V)(using p: Passed[V, A]): ArgItem = ArgItem.Single(p.word.wordOf(value))
+  private[dsl] def one[V, A <: Str](value: V)(using p: Passed[V, A]): ArgItem = ArgItem.Single(p.word.wordOf(value))
 
   // Each kind of function has a call of its own, so that the types of the arguments show in the editor.
   extension [T <: ShellTarget, C <: Capability, Out <: Str](fn: ShFn[T, C, Unit, Out])

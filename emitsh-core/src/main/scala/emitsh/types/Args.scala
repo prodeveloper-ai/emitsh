@@ -41,6 +41,7 @@ private[emitsh] def arithmeticOf(value: NumArg): ArithExpr =
     case List(part: WordPart.ParamExpand)           => ArithExpr.Expand(part)
     case List(part: WordPart.ArrayElem)             => ArithExpr.Expand(part)
     case List(part: WordPart.ArrayLen)              => ArithExpr.Expand(part)
+    case List(part: WordPart.RawExpr)               => ArithExpr.Expand(part)
     // Text from outside, captures, and words of several parts are no numbers.
     case parts => throw IllegalStateException(s"this is no number: $parts")
 

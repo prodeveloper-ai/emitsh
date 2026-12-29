@@ -22,9 +22,13 @@ class CompileSuite extends AnyFunSuite:
       // `commands` has what ShellCheck suspects, on purpose: a redirection order, a program called `if`, a
       // printf without values. And it advises against `read` without -r, which readLineRaw is for. ExecutionSuite and ShRunnerSuite run these forms.
       // It does not look into the text of a trap for the first value of a variable. It advises to write an element in a sum without ${},
-      // where Bash takes one that is not there for 0, also under set -u.
+      // where Bash takes one that is not there for 0, also under set -u. Raw code does what emitsh never writes.
       val scripts =
-        Goldens.all.filterNot(g => Set("commands", "reading with backslashes", "traps", "sums of elements")(g.name))
+        Goldens.all.filterNot(g =>
+          Set(
+            "commands", "reading with backslashes", "traps", "sums of elements", "raw code", "raw code of Bash"
+          )(g.name)
+        )
       for (dialect, chosen) <- scripts.groupBy(g => if g.shell.contains("target=bash") then "bash" else "sh") do
         val files = chosen.map(g => Files.write(dir.resolve(s"${g.name}.sh"), g.shell.getBytes("UTF-8")))
         val found = ShellCheck.check(dialect, files*).get

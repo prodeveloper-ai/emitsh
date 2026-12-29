@@ -67,6 +67,24 @@ object TypeMacro:
       )
     Checked.certify(call)
 
+  /** The rule that lets an author say what raw shell code gives: one known type. A number is allowed, because nothing about raw code
+    * is checked, and the name of the operation says so.
+    */
+  sealed trait Raw[A <: Str]
+
+  /** Checks the type in `call[A]`, where nobody has to name it: a missing one would be Nothing, which fits everywhere. */
+  inline def checkRaw[A <: Str](inline call: String): Checked[Raw[A], String] = ${ raw[A]('call) }
+
+  def raw[A <: Str: Type](call: Expr[String])(using Quotes): Expr[Checked[Raw[A], String]] =
+    import quotes.reflect.*
+    def refuse(why: String): Nothing = report.errorAndAbort(
+      s"${call.valueOrAbort}[${name[A]}] is refused: $why. Name the type of what the raw code gives, as in ${call.valueOrAbort}[Str](...). " +
+        "A generic helper must be an `inline def`, so that the type is known here."
+    )
+    val meant = concrete(TypeRepr.of[A], refuse)
+    if meant <:< TypeRepr.of[Silent] then refuse("Silent is said of a command that prints nothing")
+    Checked.certify(call)
+
   /** The rule that a parameter of a function has one known type. The value says whether it is a number. */
   sealed trait Param[A <: Str]
 

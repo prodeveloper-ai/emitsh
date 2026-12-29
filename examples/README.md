@@ -14,7 +14,9 @@ They are also acceptance tests, and none of them is published.
 - [demo-libs](demo-libs/src/main/scala/demolibs/Backup.scala): a script made of two libraries that do not know each other, [Archive](demo-libs/src/main/scala/demolibs/Archive.scala) and [Checksum](demo-libs/src/main/scala/demolibs/Checksum.scala), each with a prefix for its functions.
   The [generated script and libraries](demo-libs/generated) are committed too, and [the tests](demo-libs/src/test/scala/demolibs/BackupSuite.scala) also read the libraries from a shell script without emitsh.
   [BackupAll](demo-libs/src/main/scala/demolibs/BackupAll.scala) uses the same two POSIX libraries in a script for Bash.
+- [benchmark-interop](benchmark-interop/src/main/scala/interop/Summary.scala): a script that takes the place of [an old one](benchmark-interop/legacy/summarize.sh) and still calls [old functions](benchmark-interop/legacy/log.sh), and [a library](benchmark-interop/src/main/scala/interop/Names.scala) that [another old script](benchmark-interop/legacy/publish.sh) reads.
+  The [generated script and library](benchmark-interop/generated) are committed, and [the tests](benchmark-interop/src/test/scala/interop/InteropSuite.scala) run the old and the new script side by side and compare what they do.
 
 **An example must not depend on** the inside of emitsh: it sees what a user sees, `emitsh-core` for the script and `emitsh-test` for its tests.
 
-**Where to start reading:** Greet.scala, then Launcher.scala, then SiteConfig.scala, then Backup.scala, then PackRelease.scala.
+**Where to start reading:** Greet.scala, then Launcher.scala, then SiteConfig.scala, then Backup.scala, then PackRelease.scala, then Summary.scala.

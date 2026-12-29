@@ -602,7 +602,7 @@ enum Stmt:
   case Shift(count: Option[Word])
   case SetPositional(args: List[ArgItem])                     // set -- ... (FR-13)
   case ExecRedirects(redirects: List[Redirect])               // exec 3>&1 (FR-8)
-  case Source(path: Word)                                     // . "$path" (IR-2)
+  case Source(path: Word)                                     // . "$dir/lib.sh" (IR-2)
   case Trap(action: List[Stmt], signals: List[Signal])        // FR-15
   case ResetTrap(signals: List[Signal])                       // trap - SIGNAL
   case TempDir(prefix: String, name: String, scopeId: ScopeId) // FR-28 / AR-8
@@ -610,7 +610,7 @@ enum Stmt:
   case Continue(levels: Option[Int])
   case Exit(code: Either[Int, Word])                          // Left = checked host Int (SR-9)
   case Return(code: Either[Int, Word])
-  case RawSh(snippet: String)                                 // IR-3 opt-out
+  case RawSh(snippet: String, calls: List[WordPart])          // IR-3 opt-out; calls = FnName of what it calls
 ```
 
 ### Compilation Units (`AR-3`, `CR-5`)
@@ -767,7 +767,14 @@ val resolveDir = Target.Posix2017.shFn1[Path, Path]("resolve_dir"): inputPath =>
   distinct `ExternShFn[-ReqT, -ReqC, Args, +Out]` backed by
   `Ast.Pipeline.CallExternFn`. It ignores `Namespace` (keeping legacy names
   exact), cannot be passed to `Target.library`, and returns `SingleCmd[Out]`
-  when called with `(using Builder[ReqT, ReqC])`.
+  when called with `(using Builder[ReqT, ReqC])`. A missing function fails with
+  status 127 in every shell, also in a condition, where that counts as "no".
+- `source(file: Expr[Path])` (`IR-2`) writes a slash into every path, because the
+  shell looks for a name without one in `PATH`: `path("lib.sh")` becomes
+  `./lib.sh`, which also takes the option from a leading dash. A lone variable or
+  argument is asked when the script runs (Section 7.4). A path that is empty or
+  ends with a slash is refused (`dash` and `busybox` read a folder as an empty
+  file), and so is any other word whose folder is not written.
 - Every `emitsh.bash32.*` constructor (`defineArray`, `ansiC`, `bashSource0`,
   `matchesGlob`, `matchesRegex`, `readNul`, `whileReadNul`, `hereString`,
   `procSubIn`, `procSubOut`) requires `(using Builder[Bash32, Capability])` so
@@ -808,11 +815,31 @@ type would report the overloads in place of the reason.
 
 ### 5.4 Explicit Opt-Outs (`IR-3`, `FR-30`)
 
-- `unsafeRawSh(snippet: String)(using Builder[Posix2017, Capability]): Unit`
+- `unsafeRawSh(snippet: String, calls: ShFn[?, ?, ?, ?]*)(using Builder[Posix2017, Capability]): Unit`
   and `unsafeRawExpr[A <: Str](snippet: String): Expr[A]` emit raw target code
   accompanied by `# emitsh:raw` by default (configurable in `CompileConfig`).
-  Raw snippets are opaque to the compiler and bypass `PR-3` target-boundary
-  checks by construction (`IR-3`, `NFR-5`).
+  Raw snippets bypass `PR-3` target-boundary checks by construction (`IR-3`,
+  `NFR-5`). `calls` names the functions of the unit that only the raw code calls,
+  so that Stage 1 links them.
+- `ast.RawShell` reads a snippet as far as is needed to know that it ends where it
+  seems to end. An open quote, here-document, `$(`, `if`, or `{`, a backslash at the
+  end, or a `fi` too many would take in the lines after it, and throws when the
+  script is built; so does a snippet without a command. A raw expression must be a
+  part of one word: an unquoted blank or operator, and a `#` at its start, are
+  refused. It cannot stand in a here-document or in the word of a parameter
+  expansion, where quotes mean something else.
+- The shells of the targets do not agree on where every text ends: `$'a\'b'` is over
+  in Bash and open in dash, and a joined line can hide the end of a here-document.
+  `RawShell` fails closed: what it cannot read with certainty for all of them is
+  refused, and the message says how to write it more simply. Code that needs such
+  forms belongs in a file, for `source`.
+- `RawShell` also lists the simple commands, assignments, and function definitions
+  that it sees, for the checks of Section 7.3. An `alias` is refused, because it
+  changes the lines that come after it. What `eval` or a sourced file hides from
+  these checks is a limit (`docs/refusals.md`).
+- `unsafeRawExpr[Num]` is allowed, because nothing about raw code is checked and its
+  name says so. The type must be written out: a missing one would be `Nothing`,
+  which fits every place.
 - `readLine(v: Var[Str]): SingleCmd[Silent]` emits `IFS= read -r v` by default,
   `readLineRaw(v: Var[Str]): SingleCmd[Silent]` opts out to `read v` (`FR-30`),
   and `readNul(v: Var[Str])(using Builder[Bash32, Capability]): SingleCmd[Silent]`
@@ -949,6 +976,7 @@ macro having run. No consumer can therefore use a value and forget the check.
 | `LiteralMacro.checkAnsiC` | `ansiC(escaped)` | Validates literal `$'...'` escape sequences and rejects NUL escapes (`\0`, `\400`, `\x00`, `\c@`) that shell words cannot hold. Accepts only escapes that `bash 3.2.57` and `bash 5.2` read alike: rejects every `\u` and `\U` (Bash 4.2+, left as literal text by `bash 3.2.57`), `\c?`, `\c\`, and unknown escapes. | `FR-20` |
 | `TypeMacro.checkCustomStr[A](value)` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, singleton types (`x.type`, `this.type`, whose value may have further types), `Nothing`, and `Any`. Opaque types are judged by their definition, because their defining scope can convert between the two (`opaque type Fake <: Str = Num`); inside that scope an `opaque type Tag <: Str = Str` is `Str` and is rejected. | `SR-1`, `AR-6` |
 | `TypeMacro.checkClaimable[A]` | `typedCmd`, `shFn*` (`Out`), `externShFn*` (`Out`) | Requires one concrete type by the same rule as `checkCustomStr` (rejecting `Nothing`, abstract types, unions, intersections, and singletons, and judging opaque types by their definition) and refuses any type `<:< Num`. Allows `Str`, `Path`, `Silent`, and concrete user-defined `Str` subtypes. The token names `A`, so a proof for `Str` does not serve `Num`. | `SR-10`, `AR-2`, `AR-6`, `IR-2` |
+| `TypeMacro.checkRaw[A]` | `unsafeRawExpr` | As `checkClaimable`, but allows `Num` and refuses `Silent`. | `IR-3` |
 | `TypeMacro.checkReadable[A]` | `arg`, `envVar` | As `checkClaimable`, and refuses `Silent` too, which no value from outside can be. | `SR-4`, `SR-10`, `FR-2` |
 | `TypeMacro.kindOf[A]` | `define`, `forEach` | Refuses nothing. Records whether `A` is `<:< Num`, judging an opaque type by its definition; a type that is not one concrete type counts as a number. | `SR-10` |
 | `TypeMacro.checkLibraryExports` | `Target.library` | Inspects each argument's `ShFn` `Args` type and rejects any exported function that has a `Num` parameter, advising the author to accept `Str` and validate with `parseNum`. Stage 3 (`ExportedNumParam`) backs this up for splatted sequences. | `AR-2`, `SR-10` |
@@ -1305,7 +1333,7 @@ Stage 3 walks the full linked & transformed AST and checks:
       subshell, match, or `for` that starts with one, because it sets `$?`; if its name has no
       small letter or ends in `_proxy`, because programs know such names; or if its
       name occurs in a text of the script. With `eval`, `.`, `source`, `trap`, or
-      `set` in the script, all stay.
+      `set` in the script, a `Source`, `RawSh`, `RawExpr`, or `CallExternFn`, all stay.
 11. **Subshell state-loss guards (`FR-28`, `FR-30`):** rejects `Pipeline.ReadInto`
     anywhere inside `Pipeline.Pipe`, `Capture`, `Background`, `ProcSubIn`, or `ProcSubOut` (`ReadInPipeline`,
     because these run in subshells and discard the assignment in the current
@@ -1377,6 +1405,46 @@ changes in it ends with the block; the names declared so far stay. The main body
 each function get a walk of their own. The nodes inside a word come from `ast.Tree`,
 which keeps its own worklist, so a list of many thousand commands cannot overflow
 the stack.
+14. **Code that `emitsh` has not written (`SR-10`, `IR-2`, `IR-3`):** `Source`,
+    `RawSh`, `CallExternFn`, a `RawExpr` that assigns, a plain `eval`, `.`, or
+    `source`, a builtin such as `export` with a `RawExpr` among its arguments, and a
+    plain command with the name of a function that raw code defines run in the shell
+    of the script and can give any variable any text.
+    `compiler/Foreign.scala` follows the flow of the script: behind such code every
+    `Var[Num]` and array of numbers of the running body is in doubt, and a read of
+    it is refused (`UncheckedNumRead`) until it is assigned again.
+    `n := parseNum(n) orElse exit(1)` is the check that makes a number of it, and
+    Stage 4 writes no assignment of `n` to itself for it.
+    - A call of a function that runs such code, through any other, counts as well.
+      What runs in a subshell, a capture, a pipe, or a job changes nothing.
+    - Such code can hold a `break` or a `continue`, and in Bash 3.2 that of a function
+      reaches the loop of its caller. So the doubt goes to the end of the loop and to
+      its next round as well, past any check that follows in the body: in a loop, the
+      check stands at the start of the body.
+    - The `Num` parameters of a function are in doubt after a file or raw code, which
+      can move them with `set --`. A function from outside has arguments of its own.
+    - A trap that goes on after such code is refused in a unit with numbers, and so is
+      a trap that reads a number of a script which runs such code: it can come between
+      any two statements. A trap that raw code or `cmd("trap", ...)` sets for a signal
+      is refused there, unless its action is `exit`, or for `cmd` a function that
+      surely ends or runs no such code.
+    - `declare -i` and `declare -n` in raw code are refused, because they last for
+      every later value of the variable.
+    - In the fallback of a `parseNum` such code is refused outside of a subshell
+      (`NonTerminatingFallback`): it can divide by zero, and plain Bash would leave
+      the check.
+    - No declaration says that raw code leaves a number alone. The check is one line,
+      and a wrong declaration would run commands from a text.
+    - By name: raw code is refused if it defines a function that the unit or
+      `OwnCommand` has, holds `_emitsh_`, has the word `dir` in a function whose
+      variable is `_f_dir` in the shell, or if a `CallExternFn` has the name of a
+      function of the unit (`HygieneCollision`). The name of a function with a `Num`
+      parameter is refused anywhere in raw code (`ExportedNumParam`): a shell takes a
+      word for a name in too many places to tell them apart.
+    - A `RawExpr` in the place of a program is refused (`HygieneCollision`), because
+      it could be any word that the shell knows, such as `trap` or `if`.
+    - `trap`, `shift`, `set --`, `mktemp`, `exec`, `IFS`, and `PATH` in raw code meet
+      the same checks as in a `cmd(...)`.
 
 ### 7.4 Stage 4 Deterministic Rendering & `CompileConfig` (`CR-5`, `CR-6`)
 
@@ -1501,8 +1569,16 @@ Key Stage 4 rendering invariants (`CR-6`):
   and reopening adjacent `"..."` segments inside multi-part words); quoting and
   splitting inside raw snippets are the author's responsibility. `# emitsh:raw`
   renders on the comment line immediately preceding a raw statement or a
-  statement containing `RawExpr` (never mid-pipeline). Emitted files contain no
+  statement containing `RawExpr` (never mid-pipeline). It stands before the
+  innermost statement, and one that would share a line with others gets a line of
+  its own. A text of the script can only imitate it, and never take it away. In a
+  function a raw statement ends with `|| return`, and in `{ ... }` if it is more
+  than one simple command. Emitted files contain no
   tool checksums, edit restrictions, or fragile layout dependencies.
+- **Sourced Files (`IR-2`):** `Source` renders `. "$dir/lib.sh"`. For a lone variable
+  or argument it renders `case $file in */*) . "$file" ;; *) . "./${file:?}" ;; esac`,
+  because a name without a slash would be looked for in `PATH`, and an empty one
+  ends only some shells.
 - **Empty Block Guard:** Empty `then`, `else`, `do`, `case`, or function bodies
   emit `:` (`CR-6`).
 - **Portability Header, Pre-Flight Guards & Library Isolation (`PR-2`, `CR-5`,
@@ -1567,16 +1643,41 @@ Key Stage 4 rendering invariants (`CR-6`):
     prints no path for a builtin, nor for an applet in the builds of BusyBox
     whose applets bypass `PATH`.
 - **`DiffRunner` (`IR-4`):**
-  - Executes a legacy `.sh` file and an `emitsh`-compiled script in parallel
-    isolated temp directories under identical args, env vars, stdin, and stubs,
-    returning a structured `DiffReport` comparing exit codes, stdout, stderr,
-    and declared output paths (supporting both *Strict Equivalence* and
-    *Harden-on-Migrate* assertions).
+  - `run(legacy, migrated, shell, args, env, stdin, stubs, legacyShell, beside,
+    prepare, outputs, stubOrder, timeLimitSeconds, config): DiffReport` executes a
+    legacy `.sh` file and an `emitsh`-compiled script in parallel isolated temp
+    directories under identical args, env vars, stdin, and stubs. Both lie under one
+    name beside copies of the `beside` files, `HOME` is the folder in which they
+    start, and `TMPDIR` is a folder of their own.
+  - A script is over when all that it has started is. `FolderProcesses` finds these
+    processes through `/proc`, by a path of the script's folder in their environment,
+    their arguments, or as the folder that they run in. If one still runs at the time
+    limit, the test fails, and each is ended by its own number.
+  - A `DiffReport` holds both results and a `Difference` for each `Aspect`:
+    `ExitCode`, `Stdout`, `Stderr`, `StubCalls(program)`, `StubOrder`, `File(path)`
+    (contents, mode, or where a link leads), and `LeftBehind`, files in `TMPDIR` that
+    only the new script leaves. What both leave there is compared as any other file.
+    Bytes are compared, not decoded text, also in names and in arguments of stubs. All
+    of the folder counts unless `outputs` names paths in it.
+  - Only what is known to be noise is no difference: the path of the folder, the times
+    of files, the end of a name in `TMPDIR` if it is the number of the script's process
+    or a word of six or more characters that nothing given to the script holds, and the
+    number of a line that the script has, in a message with the words of a shell.
+  - The mode of an unreadable file with more than one name is never changed, because the
+    other name can be outside of the test. Such a file is always a difference.
+  - *Strict Equivalence* is `assertEquivalent()`. *Harden-on-Migrate* is
+    `assertHardened(aspects*)`: the new script differs in exactly these aspects. An
+    aspect that is not named fails it, and so does a named one without a difference,
+    which would hide a later one. `LeftBehind` cannot be named.
+  - It is no sandbox. It sees what a script writes in the folder of the test, and not
+    what it writes to an absolute path elsewhere.
 - **`Adversarial` fixtures (`VR-6`):** Shared execution corpus covering spaces,
   single and double quotes, literal `$()` and backticks, `*` globs, leading
   dashes (`-rf`), poisoned `CDPATH`, zero-argument `"$@"` and empty arrays
   under `set -u`, custom/restricted `$TMPDIR` (`FR-28`), and NUL-delimited
-  streams on Bash tiers, replayed across the `VR-4` CI matrix.
+  streams on Bash tiers, replayed across the `VR-4` CI matrix. It is public, so that
+  projects can test their own scripts with it. A text with a command in it creates the
+  file `Adversarial.canary`, and `assertUntouched` looks for that.
 
 ### 8.2 Negative Compile Test Strategy (`VR-1`)
 

@@ -23,7 +23,12 @@ object ShellCheck:
         .flatMap(_.linesIterator.collectFirst { case s"version: $v" => v })
     }
 
+  /** What it says about a file that a script reads: that it does not look into it. Such a file is there only when the script runs. */
+  private val SourcedFile = "--exclude=SC1090,SC1091"
+
   /** Checks scripts that lie in one directory, as `dialect`, `sh` or `bash`; None when there is no ShellCheck. */
   def check(dialect: String, scripts: Path*): Option[ExecResult] =
     val dir = scripts.head.getParent
-    program(dir).map(p => Exec.run(p ++ List("-s", dialect) ++ scripts.map(_.toString), dir, Map.empty, ""))
+    program(dir).map(p =>
+      Exec.run(p ++ List("-s", dialect, SourcedFile) ++ scripts.map(_.toString), dir, Map.empty, "")
+    )

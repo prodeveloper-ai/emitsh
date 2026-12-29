@@ -17,7 +17,7 @@ private[emitsh] object Render:
     // The caller of a library can have set pipefail.
     val pipefail = Startup.hasArrays(unit.targetId) &&
       (unit.isLibrary || config.protectiveOptions.hasPipefail(unit.targetId))
-    val renderer  = new Render(config.indentWidth, folders, marksEnd, pipefail)
+    val renderer  = new Render(config.indentWidth, folders, marksEnd, pipefail, config.emitRawOptOutMarkers)
     val shebang   = Option.when(!unit.isLibrary)(unit.targetId.shebang)
     val options   = if unit.isLibrary then None else shellOptions(unit, config)
     val header    = shebang.toList ++ portability(unit, config) ++ options
@@ -61,6 +61,14 @@ private[emitsh] object Render:
   /** The same for the name of a command, where `a=b` would assign a variable and `if` start a statement. */
   private def commandName(text: String): String =
     if text.contains('=') || IdentMacro.ReservedWords(text) then singleQuoted(text) else literal(text)
+
+  /** The comment on the line before raw code of the author, for a reader who has only the script (IR-3). */
+  val RawMarker = s"# ${Product.name}:raw"
+
+  /** Whether the lines of this statement itself hold raw code, and not only those of a statement inside it. */
+  def isRaw(stmt: Stmt): Boolean = stmt.isInstanceOf[Stmt.RawSh] || Tree.ofItself(stmt).exists:
+    case WordPart.RawExpr(_) => true
+    case _                   => false
 
   /** What stands between `<<EOF` and `EOF`, with a newline at its end unless it is empty. */
   def hereDocText(body: Either[String, Word]): String = new Render(0).hereDocText(body)
@@ -114,12 +122,14 @@ private final case class Place(
   *   on a target without arrays
   * @param marksEnd whether `exit` goes through [[Startup.Exit]] where the status can be 0
   * @param pipefail whether the shell can have `pipefail` on
+  * @param marksRaw whether a comment stands before raw code
   */
 private final class Render(
     indentWidth: Int,
     folders: Map[String, String] = Map.empty,
     marksEnd: Boolean = false,
     pipefail: Boolean = false,
+    marksRaw: Boolean = true,
 ):
   import Render.*
 
@@ -151,7 +161,10 @@ private final class Render(
     */
   private def statements(stmts: List[Stmt], at: Place): List[String] = stmts match
     case Nil => Nil
-    case _   => stmts.init.flatMap(statement(_, at.before)) ::: statement(stmts.last, at)
+    case _   => stmts.init.flatMap(marked(_, at.before)) ::: marked(stmts.last, at)
+
+  private def marked(stmt: Stmt, at: Place): List[String] =
+    (if marksRaw && isRaw(stmt) then List(RawMarker) else Nil) ::: statement(stmt, at)
 
   /** A whole line, followed by the here-documents that it opens. */
   private def line(text: => String): String =
@@ -230,8 +243,31 @@ private final class Render(
         case _         => None
       val quoted = singleQuoted(text.getOrElse(block(action, inside).mkString("\n", "\n", "\n")))
       List(own(OwnCommand.Trap, quoted :: signals.map(_.toString)*))
+    case Stmt.Source(path)      => source(path, at)
+    case Stmt.RawSh(snippet, _) =>
+      val raw = RawShell.statements(snippet)
+      if at.guard.isEmpty then raw.lines
+      // What follows the last line could be part of a comment, or belong to the last command alone.
+      else if raw.isOneCommand then List(snippet + at.guard)
+      else "{" :: raw.lines.map(indent) ::: List(s"}${at.guard}")
     case Stmt.ResetTrap(signals) => List(own(OwnCommand.Trap, "-" :: signals.map(_.toString)*))
     case single: OneLine         => List(line(oneLine(single, at)))
+
+  /** Without a slash in the path the shell looks for the file in PATH, and dash nowhere else. */
+  private def source(path: Word, at: Place): List[String] =
+    val command = OwnCommand.Source.text
+    path.normal match
+      case List(param @ (WordPart.VarRef(_, _) | WordPart.SpecialParam(_, _))) =>
+        val value = expansion(param, None)
+        val name  = value.filterNot("${}".contains(_))
+        List(
+          s"case $value in",
+          indent(s"*/*) $command \"$value\"${at.guard} ;;"),
+          // dash and BusyBox take a folder, which ./ alone would be, for an empty file.
+          indent(s"*) $command \"./$${$name:?}\"${at.guard} ;;"),
+          "esac",
+        )
+      case _ => List(line(s"$command ${argument(path)}${at.guard}"))
 
   /** The same with arrays, where one list remembers every folder, so that the line can run again. */
   private def tempDirInArray(prefix: String, name: String, at: Place): List[String] =
@@ -319,6 +355,8 @@ private final class Render(
 
   /** The text of a statement that is one simple command, so that it can follow `||` without braces. */
   private def simple(stmt: Stmt, at: Place): Option[() => String] = stmt match
+    // The comment that marks raw code needs a line of its own.
+    case raw if isRaw(raw)                                                    => None
     case Stmt.Run(commands) if !commands.isInstanceOf[AndOr.Single]           => None
     case single: OneLine                                                      => Some(() => oneLine(single, at))
     case Stmt.Assign(name, _, AssignRhs.WordRhs(word, Nil), _) if !at.isLocal =>
@@ -333,17 +371,22 @@ private final class Render(
   /** An assignment has the status of the last capture in it. */
   private def captureGuard(values: List[Node], at: Place): String = if hasCapture(values) then at.guard else ""
 
-  private def hasCapture(values: List[Node]): Boolean =
-    Tree.all(values).exists { case WordPart.Capture(_, _) => true; case _ => false }
+  private def hasCapture(values: List[Node]): Boolean = Tree.all(values).exists:
+    case WordPart.Capture(_, _)    => true
+    case WordPart.RawExpr(snippet) => snippet.contains("$(") || snippet.contains('`')
+    case _                         => false
 
   private def assign(name: String, value: AssignRhs, at: Place): List[String] = value match
     case AssignRhs.WordRhs(word, orElse)                => fallback(name, word, orElse, at)
     case AssignRhs.ParseNumRhs(source, trim, onInvalid) =>
-      read(name, source) :: trimmed(name, trim) ::: check(name, onInvalid, at)
+      read(name, source) ::: trimmed(name, trim) ::: check(name, onInvalid, at)
 
-  /** A capture that fails must not leave what it printed: `12` before an error is no answer. */
-  private def read(name: String, source: Word): String = line:
-    assignment(name, source) + (if hasCapture(List(source)) then s" || $name=''" else "")
+  /** A capture that fails must not leave what it printed: `12` before an error is no answer. A variable that is checked again has its
+    * value already.
+    */
+  private def read(name: String, source: Word): List[String] = source.normal match
+    case List(WordPart.VarRef(own, Some(_))) if own == name => Nil
+    case _ => List(line(assignment(name, source) + (if hasCapture(List(source)) then s" || $name=''" else "")))
 
   /** Drops the longest run of blanks at the start, and then at the end. */
   private def trimmed(name: String, trim: Boolean): List[String] =
@@ -371,7 +414,7 @@ private final class Render(
   private def block(stmts: List[Stmt], at: Place): List[String] =
     (if stmts.isEmpty then List(OwnCommand.Nothing.text) else statements(stmts, at)).map(indent)
 
-  private def indent(entry: String): String = " " * indentWidth + entry
+  private def indent(entry: String): String = if entry.isEmpty then entry else " " * indentWidth + entry
 
   /** The shell neither splits the value of an assignment nor expands `*` in it, so a single expansion needs no
     * quotes: `dir=$(pwd -P)`.
@@ -499,8 +542,8 @@ private final class Render(
 
   /** Whether these commands are more than one in a pipe, or a function, which can have one. */
   private def hasPipe(commands: AndOr): Boolean = Tree.all(List(commands)).exists:
-    case Pipeline.Pipe(_, _) | Pipeline.CallFn(_, _, _) => true
-    case _                                              => false
+    case Pipeline.Pipe(_, _) | Pipeline.CallFn(_, _, _) | Pipeline.CallExternFn(_, _, _) => true
+    case _                                                                               => false
 
   /** Commands between parentheses. A here-document ends with a line of its own, so the closing one goes to the next line. */
   private def inside(commands: AndOr): String =
@@ -529,14 +572,24 @@ private final class Render(
     case WordPart.Lit(start) :: rest if Inert.matches(start) => start + doubleQuoted(rest)
     case parts                                               => doubleQuoted(parts)
 
-  /** Between double quotes `$'...'` is no more than its characters, so it stands outside of them: `"$a"$'\t'"$b"`. */
+  /** Between double quotes `$'...'` is no more than its characters, so it stands outside of them: `"$a"$'\t'"$b"`. So does raw
+    * code, which brings its own quotes.
+    */
   private def doubleQuoted(parts: List[WordPart]): String =
     @tailrec
     def segments(left: List[WordPart], done: String): String = left match
-      case Nil                           => done
-      case (ansi: WordPart.AnsiC) :: end => segments(end, done + expansion(ansi, None))
-      case _                             =>
-        val (inside, rest) = left.span(!_.isInstanceOf[WordPart.AnsiC])
+      case Nil                            => done
+      case (ansi: WordPart.AnsiC) :: end  => segments(end, done + expansion(ansi, None))
+      case WordPart.RawExpr(raw) :: after =>
+        after match
+          // Two of them side by side could read as one: $a and b.
+          case WordPart.RawExpr(_) :: _ => segments(after, s"$done$raw\"\"")
+          // The shell does not know the ~ in ~name"/x".
+          case WordPart.Lit(text) :: rest if text.startsWith("/") && Inert.matches(text) =>
+            segments(rest, done + raw + text)
+          case _ => segments(after, done + raw)
+      case _ =>
+        val (inside, rest) = left.span { case WordPart.AnsiC(_) | WordPart.RawExpr(_) => false; case _ => true }
         segments(rest, done + expansions(inside, "\\$`\"").mkString("\"", "", "\""))
     segments(parts, "")
 
@@ -588,6 +641,7 @@ private final class Render(
     case WordPart.ArrayElem(name, _, index) => s"$${$name[${arithmetic(index)}]}"
     case WordPart.ArrayLen(name, _)         => s"$${#$name[@]}"
     case WordPart.BashSource0               => "${BASH_SOURCE[0]}"
+    case WordPart.RawExpr(snippet)          => snippet
 
   private def parameter(name: String, op: ParamOp): String = op match
     case ParamOp.Default(colon, word)         => s"$name${if colon then ":" else ""}-${operand(word)}"
@@ -667,5 +721,6 @@ private final class Render(
     case ArithExpr.Expand(part)            => expansion(part, None)
 
   private def arithmeticOperand(expr: ArithExpr): String = expr match
-    case ArithExpr.BinOp(_, _, _) => s"(${arithmetic(expr)})"
-    case single                   => arithmetic(single)
+    // Raw code can be a calculation as well.
+    case ArithExpr.BinOp(_, _, _) | ArithExpr.Expand(WordPart.RawExpr(_)) => s"(${arithmetic(expr)})"
+    case single                                                           => arithmetic(single)

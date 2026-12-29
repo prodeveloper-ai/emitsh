@@ -22,7 +22,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     for
       (fn, body) <- bodies
       node       <- Tree.all(body).toList
-      change     <- changeOf(fn, node)
+      change     <- changesOf(fn, node)
     yield change
 
   def check(): Unit =
@@ -35,14 +35,19 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
       interrupted()
     if !config.suppressedAudits(AuditRule.TempDirWithoutCleanup) then leftBehind()
 
-  private def changeOf(fn: Option[FnDef], node: Node): Option[Change] = node match
+  private def changesOf(fn: Option[FnDef], node: Node): List[Change] = node match
     case Stmt.Trap(action, signals) =>
-      Some(Change(fn, "onTrap", signals.map(signal => Some(signal.toString)), sets = true, acts = action.nonEmpty))
+      List(Change(fn, "onTrap", signals.map(signal => Some(signal.toString)), sets = true, acts = action.nonEmpty))
     case Stmt.ResetTrap(signals) =>
-      Some(Change(fn, "resetTrap", signals.map(signal => Some(signal.toString)), sets = false))
+      List(Change(fn, "resetTrap", signals.map(signal => Some(signal.toString)), sets = false))
     case cmd: Pipeline.Cmd =>
       Invocation.of(cmd).trap.map(change => Change(fn, "cmd(\"trap\", ...)", change.signals, change.sets, change.acts))
-    case _ => None
+        .toList
+    case raw: Stmt.RawSh =>
+      Invocation.in(raw).flatMap(_.trap).map(change =>
+        Change(fn, "a trap in unsafeRawSh", change.signals, change.sets, change.acts)
+      )
+    case _ => Nil
 
   /** The shell that reads a library has traps of its own, and a library does not know them. */
   private def inLibrary(): Unit =
@@ -61,7 +66,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     if folders.nonEmpty then
       for
         (fn, body) <- bodies
-        if Tree.all(body).exists { case cmd: Pipeline.Cmd => Invocation.of(cmd).locks("PATH"); case _ => false }
+        if Tree.all(body).exists(Invocation.in(_).exists(_.locks("PATH")))
       do
         error(
           ErrorCode.TrapConflict,
@@ -140,7 +145,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
 
   /** The nodes in the actions of traps, and the functions that a trap can call. */
   private lazy val trapped: Traps.Trapped =
-    val nodes = bodies.flatMap((fn, body) => Tree.all(body).filter(node => changeOf(fn, node).exists(_.sets)))
+    val nodes = bodies.flatMap((fn, body) => Tree.all(body).filter(node => changesOf(fn, node).exists(_.sets)))
       .flatMap(node => Tree.all(List(node)))
     val called = nodes.collect:
       case Pipeline.CallFn(fn, _, _) => fn
@@ -154,7 +159,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     for
       (fn, body) <- bodies
       node       <- Tree.all(body)
-      change     <- changeOf(fn, node)
+      change     <- changesOf(fn, node)
       if change.sets && change.signals.exists(!_.contains(Signal.EXIT.toString))
       calls = node match
         case Stmt.Trap(action, _) => if endsScript(action) then Nil else Tree.calls(action)
@@ -176,15 +181,15 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     */
   private def interrupted(): Unit =
     val waits = bodies.flatMap((_, body) => Tree.all(body)).collectFirst:
-      case Stmt.Wait(_)                                                  => "waits for a job"
-      case Pipeline.ReadInto(_, _, _, _, _)                              => "reads lines"
-      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("wait") => "waits for a job"
-      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("read") => "reads lines"
+      case Stmt.Wait(_)                                                => "waits for a job"
+      case Pipeline.ReadInto(_, _, _, _, _)                            => "reads lines"
+      case node if Invocation.in(node).exists(_.name.contains("wait")) => "waits for a job"
+      case node if Invocation.in(node).exists(_.name.contains("read")) => "reads lines"
     for
       what       <- waits
       (fn, body) <- bodies
       node       <- Tree.all(body)
-      change     <- changeOf(fn, node)
+      change     <- changesOf(fn, node)
       signal     <- change.signals.find(!_.contains(Signal.EXIT.toString))
       if change.sets && goesOn(node)
     do
@@ -202,9 +207,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     case Stmt.Trap(action, _) => !endsScript(action)
     case _ => Tree.all(List(node)).exists { case WordPart.FnName(f) => !endsScript(f.body); case _ => false }
 
-  private def endsScript(action: List[Stmt]): Boolean =
-    !Tree.all(action).exists { case Stmt.Return(_) => true; case _ => false } &&
-      new Statements(None, hidesPipes = false, forAnyCaller = false, functions, ListBuffer.empty).surelyEnds(action)
+  private def endsScript(action: List[Stmt]): Boolean = Traps.endsScript(action, functions)
 
   /** Safety audits, which an author can switch off (CR-4). */
   private def leftBehind(): Unit =
@@ -220,9 +223,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
             s"a trap with exit as well. $Suppress",
         )
     for (fn, body) <- bodies do
-      val commands = Runs.sites(body).collect { case Runs.Site(cmd: Pipeline.Cmd, _, inCopy) =>
-        (Invocation.of(cmd), inCopy)
-      }
+      val commands = Runs.sites(body).flatMap(site => Invocation.in(site.node).map(_ -> site.inCopy))
       val replaces = commands.exists((command, inCopy) =>
         command.name.contains("exec") && command.args.nonEmpty && !inCopy
       )
@@ -246,12 +247,12 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     def follow(fn: Option[FnDef], body: List[Node], removed: Boolean): Unit =
       val (here, copies) = Runs.shells(body)
       here.foreach:
-        case cmd: Pipeline.Cmd
-            if !removed && Invocation.of(cmd).name.exists(_.split('/').lastOption.contains("mktemp")) =>
-          found += fn
-        case Pipeline.CallFn(called, _, _) => enter(called, removed)
-        case WordPart.FnName(called)       => enter(called, removed)
-        case _                             => ()
+        case cmd: Pipeline.Cmd if !removed && makesFile(Invocation.of(cmd)) => found += fn
+        case Stmt.RawSh(text, _) if !removed && RawShell.makesFile(text)    => found += fn
+        case WordPart.RawExpr(text) if !removed && RawShell.makesFile(text) => found += fn
+        case Pipeline.CallFn(called, _, _)                                  => enter(called, removed)
+        case WordPart.FnName(called)                                        => enter(called, removed)
+        case _                                                              => ()
       copies.foreach(shell(fn, _, removed))
     def enter(called: FnDef, removed: Boolean): Unit =
       for fn <- functions.get(called.name) if seen.add((fn.name, removed)) do follow(Some(fn), fn.body, removed)
@@ -260,17 +261,25 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     for fn <- functions.inOrder if !seen.exists(_._1 == fn.name) do shell(Some(fn), fn.body, removed = false)
     found.toList.distinctBy(_.map(_.name))
 
+  private def makesFile(command: Invocation): Boolean =
+    command.name.exists(_.split('/').lastOption.contains("mktemp"))
+
   /** Whether these statements give the shell that runs them a trap for EXIT, themselves or in a function that they call. */
   private def setsExit(body: List[Node], seen: mutable.Set[String]): Boolean =
     Runs.shells(body)._1.exists:
       case Pipeline.CallFn(called, _, _) =>
         functions.get(called.name).exists(fn => seen.add(fn.name) && setsExit(fn.body, seen))
-      case node => changeOf(None, node).exists(c => c.sets && c.acts && c.signals.contains(Some(Signal.EXIT.toString)))
+      case node => changesOf(None, node).exists(c => c.sets && c.acts && c.signals.contains(Some(Signal.EXIT.toString)))
 
   private def error(code: ErrorCode, message: String, fn: Option[FnDef], hint: String): Unit =
     errors += ScriptError(code, message, fn.fold("script:main")(f => s"fn:${f.name}"), hint)
 
 private[compiler] object Traps:
+  /** Whether nothing of the script runs after this action. */
+  def endsScript(action: List[Stmt], functions: Functions): Boolean =
+    !Tree.all(action).exists { case Stmt.Return(_) => true; case _ => false } &&
+      new Statements(None, hidesPipes = false, forAnyCaller = false, functions, ListBuffer.empty).surelyEnds(action)
+
   private final case class Trapped(nodes: List[Node], functions: Set[String])
 
   /** The signals that the script handles itself when it has temporary folders. The one that is left out is QUIT, which a person sends

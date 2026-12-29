@@ -27,6 +27,7 @@ private[compiler] object Verify:
       new Statements(None, hidesPipes, script.isLibrary, functions, errors, s"capability:${check.capability}")
         .check(List(statement(check)))
     recursion(functions, errors)
+    Foreign.check(script, errors)
     Traps(script, config, errors).check()
     Names(hygienic, functions, script.checks.map(statement), errors).check()
     exports(script, errors)
@@ -269,9 +270,10 @@ private final class Names(
   /** The functions that a trap can call, which it does wherever the script is. */
   private val byTraps: Set[String] =
     val roots = script.bodies.flatMap(Tree.all(_)).flatMap:
-      case Stmt.Trap(action, _)                                   => Tree.calls(action)
-      case cmd: Pipeline.Cmd if Invocation.of(cmd).trap.isDefined => Tree.calls(List(cmd))
-      case _                                                      => Nil
+      case Stmt.Trap(action, _)                                             => Tree.calls(action)
+      case stmt: Stmt.RawSh if Invocation.in(stmt).exists(_.trap.isDefined) => Tree.calls(List(stmt))
+      case cmd: Pipeline.Cmd if Invocation.of(cmd).trap.isDefined           => Tree.calls(List(cmd))
+      case _                                                                => Nil
     linked.reachable(roots).map(_.name).toSet
 
   /** The variable that a function of Bash has under this name, and that `user` would find in place of another: Bash looks for a name in
@@ -304,6 +306,8 @@ private final class Names(
       programs(fn, body)
       changes(fn, body)
       mentions(fn, body)
+      raw(fn, body)
+      changesLines(fn, body)
       hidden(fn, body)
     passedOn()
     for fn <- functions do
@@ -481,15 +485,95 @@ private final class Names(
 
   /** A command that calls the function by its name can give it any text. */
   private def mentions(user: Option[FnDef], body: List[Stmt]): Unit =
-    val named = Tree.all(body).collect { case WordPart.FnName(fn) if fn.hasNumParam => fn.name }.toList.distinct
-    for name <- named do
+    val named = Tree.all(body).flatMap:
+      case WordPart.FnName(fn) if fn.hasNumParam => List("a command gets" -> fn.name)
+      case Stmt.RawSh(text, _)                   => withNumbers(text).map("raw code has" -> _)
+      case WordPart.RawExpr(text)                => withNumbers(text).map("raw code has" -> _)
+      // These run the text that they get.
+      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.exists(Set("eval", "trap")) =>
+        Invocation.of(cmd).args.flatMap(arg => Tree.all(List(arg))).collect { case WordPart.Lit(text) => text }
+          .flatMap(withNumbers).map("a command gets" -> _)
+      case _ => Nil
+    .toList.distinctBy(_._2)
+    for (what, name) <- named do
       errors += ScriptError(
         ErrorCode.ExportedNumParam,
-        s"a command gets the name of \"$name\", which takes a number. The command can call it with any text, and Bash runs the commands " +
-          "in a text that it calculates with",
+        s"$what the name of \"$name\", which takes a number. That can call it with any text, and Bash runs the " +
+          "commands in a text that it calculates with",
         context(user),
         "Take a Str, and check it inside the function: val n = define(\"n\", parseNum(text) orElse returnCode(2)).",
       )
+
+  /** The functions that take a number and whose names stand anywhere in this shell code. */
+  private def withNumbers(text: String): List[String] =
+    functions.filter(fn => fn.hasNumParam && RawShell.mentions(text, fn.name)).map(_.name)
+
+  /** What makes other lines mean something else than what is written there. */
+  private def changesLines(user: Option[FnDef], body: List[Stmt]): Unit =
+    val nodes  = Tree.all(body).toList
+    val called = nodes.flatMap(Invocation.in)
+    if called.exists(call => call.name.contains("alias") && call.args.nonEmpty) then
+      collision(
+        user,
+        "an alias changes what the lines after it mean, those of the script as well, and not in every shell",
+        "Write a function in its place, with shFn.",
+      )
+    if nodes.exists { case cmd: Pipeline.Cmd => Invocation.of(cmd).isRaw; case _ => false } then
+      collision(
+        user,
+        "raw code stands in the place of a program. It could be any word that the shell knows, such as trap, exec or if, and the checks " +
+          "would not see it",
+        "Write the name of the program as a text, or all of the command with unsafeRawSh.",
+      )
+    for
+      what <- nodes.collect { case raw: Stmt.RawSh => Invocation.in(raw).flatMap(_.lastingRisk) }.flatten.distinct
+    do
+      errors += ScriptError(
+        ErrorCode.UncheckedNumRead,
+        s"raw code has $what. It lasts for every later value of the variable, also for one that the script gives it: Bash would calculate " +
+          "with a text and run the commands in it, or write to another variable",
+        context(user),
+        "Leave the option out. For a number, write define(\"n\", 1), and calculate with n + 1.",
+      )
+
+  /** Raw code and functions from outside meet the script by names alone. */
+  private def raw(user: Option[FnDef], body: List[Stmt]): Unit =
+    val known = functions.map(_.name).toSet
+    val own   = user.filterNot(Transform.hasLocal).toList.flatMap(fn => Tree.definitions(fn.body).map(_._1)).distinct
+    for name <- Tree.all(body).collect { case Pipeline.CallExternFn(name, _, _) if known(name) => name }.toList.distinct
+    do
+      collision(
+        user,
+        s"the script calls \"$name\" as a function from outside, and it has a function of its own of that name. The shell knows only the one " +
+          "that it has read last",
+        "Rename the function of the script, or put it in a Namespace.",
+      )
+    val texts = Tree.all(body).collect:
+      case Stmt.RawSh(text, _)    => text -> RawShell.statements(text).defined
+      case WordPart.RawExpr(text) => text -> Set.empty[String]
+    for (text, defined) <- texts.toList.distinct do
+      if text.contains(Product.reservedPrefix) then
+        collision(
+          user,
+          s"raw code has a name that starts with ${Product.reservedPrefix}, and ${Product.name} keeps those for code that it generates",
+          "Choose another name.",
+        )
+      for name <- defined.toList.sorted if known(name) || OwnCommand.names(name) do
+        collision(
+          user,
+          s"raw code defines a function \"$name\", " +
+            (if known(name) then "and the script has one of that name"
+             else s"which is a command that ${Product.name} writes into scripts") +
+            ". The shell would run the one of the raw code in its place",
+          "Rename the function in the raw code.",
+        )
+      for fn <- user; name <- own if !name.forall(_.isDigit) && RawShell.mentions(text, name) do
+        val inShell = Transform.nameOf(fn, name)
+        collision(
+          user,
+          s"raw code has the word \"$name\", which would be a variable of the shell, and the one of this function is $inShell there",
+          s"Write $inShell in the raw code. If it means something else, choose another name for the variable of the function.",
+        )
 
   private def exported(fn: Option[FnDef]): Unit =
     for f <- fn if !Transform.hasLocal(f) do
@@ -530,7 +614,8 @@ private final class Names(
 
   /** A shell looks for a function before it looks for a program. */
   private def programs(user: Option[FnDef], body: List[Stmt]): Unit =
-    val known  = functions.map(_.name).toSet
+    val extern = Tree.all(script.bodies.flatten).collect { case Pipeline.CallExternFn(name, _, _) => name }.toSet
+    val known  = functions.map(_.name).toSet ++ extern
     val called = Tree.all(body).collect { case cmd: Pipeline.Cmd =>
       // `command deploy` goes past the function, and `command -v deploy` finds it.
       val asked = Invocation.of(cmd)

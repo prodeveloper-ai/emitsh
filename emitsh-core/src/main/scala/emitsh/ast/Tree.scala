@@ -39,6 +39,8 @@ private[emitsh] object Tree:
     case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_)   => Nil
     case Stmt.Trap(action, _)                        => action
     case Stmt.Break(_) | Stmt.Continue(_)            => Nil
+    case Stmt.Source(path)                           => List(path)
+    case Stmt.RawSh(_, calls)                        => calls
     case Stmt.Exit(code)                             => code.toOption.toList
     case Stmt.Return(code)                           => code.toOption.toList
     case Cond.FileTest(_, path)                      => List(path)
@@ -81,10 +83,17 @@ private[emitsh] object Tree:
       read :: operand(op).toList
     case WordPart.ArrayElem(_, _, index)                                                            => List(index)
     case WordPart.Lit(_) | WordPart.VarRef(_, _) | WordPart.SpecialParam(_, _) | WordPart.FnName(_) => Nil
-    case WordPart.AnsiC(_) | WordPart.ArrayLen(_, _) | WordPart.BashSource0                         => Nil
+    case WordPart.AnsiC(_) | WordPart.ArrayLen(_, _) | WordPart.BashSource0 | WordPart.RawExpr(_)   => Nil
     case ArithExpr.BinOp(left, _, right)                                                            => List(left, right)
     case ArithExpr.Expand(part)                                                                     => List(part)
     case ArithExpr.Lit(_) | ArithExpr.VarRef(_, _) | ArithExpr.SpecialParam(_, _)                   => Nil
+
+  /** The statement without the statements inside it, and all that is in that. */
+  def ofItself(stmt: Stmt): Iterator[Node] =
+    def inside(node: Node): List[Node] = children(node).filterNot(_.isInstanceOf[Stmt])
+    Iterator.unfold(List[Node](stmt)):
+      case Nil          => None
+      case node :: rest => Some((node, inside(node) ::: rest))
 
   /** The word after the operator, if there is one. */
   def operand(op: ParamOp): Option[Word] = op match

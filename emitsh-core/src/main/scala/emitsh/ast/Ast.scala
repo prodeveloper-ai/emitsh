@@ -23,8 +23,8 @@ private[emitsh] enum ArithExpr:
   /** `ownerScopeId` is the function that `$1` is a parameter of. */
   case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId])
 
-  /** `${#v}`, `${n:-0}`, `${sizes[i]}`: an expansion that gives a number. */
-  case Expand(part: WordPart.ParamExpand | WordPart.ArrayElem | WordPart.ArrayLen)
+  /** `${#v}`, `${n:-0}`, `${sizes[i]}`: an expansion that gives a number, or raw code of which its author says so. */
+  case Expand(part: WordPart.ParamExpand | WordPart.ArrayElem | WordPart.ArrayLen | WordPart.RawExpr)
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
 
 /** What `${...}` does with a parameter. `colon` treats an empty value as one that is not set. */
@@ -90,6 +90,9 @@ private[emitsh] enum WordPart:
 
   /** The name of a function as a text, for a command that will call it. The script holds the function, as if it called it itself. */
   case FnName(fn: FnDef)
+
+  /** Shell code of the author, which stands in the script as it is written here: no quotes are put around it. */
+  case RawExpr(snippet: String)
 
 /** One shell word: it reaches a command as one argument, whatever it holds. */
 private[emitsh] final case class Word(parts: List[WordPart]):
@@ -303,6 +306,14 @@ private[emitsh] enum Stmt:
     * script removes it when it ends.
     */
   case TempDir(prefix: String, name: String, scopeId: ScopeId)
+
+  /** `. path`, which runs the commands of another file in this shell. */
+  case Source(path: Word)
+
+  /** Statements of the author, which stand in the script as they are written here. `calls` are the functions that they call: nothing
+    * else would tell that the script needs them.
+    */
+  case RawSh(snippet: String, calls: List[WordPart])
 
   /** `action` runs when one of the signals comes. */
   case Trap(action: List[Stmt], signals: List[Signal])

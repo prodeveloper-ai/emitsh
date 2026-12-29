@@ -254,7 +254,7 @@ object Goldens:
       "#!/usr/bin/env bash\n# emitsh: target=bash-3.2+ caps=mktemp\n\npwd -P\n",
       CompileConfig(protectiveOptions = ProtectiveOptions(errexit = false, nounset = false, pipefail = Some(false)))
     ),
-  ) ::: ControlFlowGoldens.all ::: FunctionGoldens.all ::: TrapGoldens.all ::: BashGoldens.all
+  ) ::: ControlFlowGoldens.all ::: FunctionGoldens.all ::: TrapGoldens.all ::: BashGoldens.all ::: InteropGoldens.all
 
   trait Flock extends Capability
   private def twoCapabilities =

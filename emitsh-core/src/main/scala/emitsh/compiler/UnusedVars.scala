@@ -114,6 +114,7 @@ private[compiler] object UnusedVars:
     case Stmt.Subshell(body, _)          => body.headOption.exists(usesStatus)
     case Stmt.Match(_, branches, _)      => branches.exists(_._2.headOption.exists(usesStatus))
     case Stmt.ForIn(_, _, _, body, _, _) => body.headOption.exists(usesStatus)
+    case Stmt.RawSh(snippet, _)          => snippet.contains("$?") || snippet.contains("${?")
     // Without a status of its own, this ends the script or the function with `$?`.
     case Stmt.Run(commands) => Tree.all(List(commands)).exists:
         case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "return"))
@@ -130,6 +131,7 @@ private[compiler] object UnusedVars:
   private def isPure(word: Word): Boolean = Tree.all(List(word)).forall:
     case WordPart.Capture(_, _) | WordPart.VarRef(_, None)  => false
     case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0 => false
+    case WordPart.RawExpr(_)                                => false
     case WordPart.SpecialParam(symbol, owner) => owner.isDefined || !symbol.forall(_.isDigit) || symbol == "0"
     case WordPart.ParamExpand(_, ParamOp.OrFail(_) | ParamOp.AssignDefault(_)) => false
     case ArithExpr.BinOp(_, "/" | "%", _)                                      => false
@@ -185,5 +187,7 @@ private[compiler] object UnusedVars:
     case Pipeline.Cmd(_, program, args, _) =>
       // Among the arguments too: `env` and its like run another command.
       (ArgItem.Single(program) :: args).flatMap(_.literal).exists(Set("eval", ".", "source", "trap", "set"))
-    case Pipeline.CallExternFn(_, _, _) => true
-    case _                              => false
+    case Pipeline.CallExternFn(_, _, _)    => true
+    case Stmt.Source(_) | Stmt.RawSh(_, _) => true
+    case WordPart.RawExpr(_)               => true
+    case _                                 => false

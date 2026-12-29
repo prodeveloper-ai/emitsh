@@ -10,7 +10,7 @@ export emitsh.types.{
 export emitsh.types.{Spread, allArgs, Arg, WordArg, NumArg, unsafeNonZero}
 export emitsh.types.{AndOr, Pipeline, SingleCmd, SilencedCmd, MergedCmd, Command, RedirectSpec, HereDoc, &&, ||}
 export emitsh.types.{Cond, Pattern}
-export emitsh.dsl.{Builder, ShFn, AndMore, Namespace}
+export emitsh.dsl.{Builder, ShFn, ExternShFn, AndMore, Namespace}
 export emitsh.dsl.{
   path, str, scriptPath, argCount, lastStatus, shellPid, arg, envVar, capture, parseNum, +, -, `*`, /, %
 }
@@ -26,6 +26,7 @@ export emitsh.dsl.{subshell, group, background, waitFor, shift, setArgs}
 export emitsh.dsl.{Redirect, execRedirects, hereDocLiteral, hereDocExpanded}
 export emitsh.dsl.{readLine, readLineRaw, defineRead, defineReadRaw, whileRead, whileReadRaw}
 export emitsh.dsl.{cmd, cd, pwd, dirname, basename, printf, echo, trueCmd, falseCmd, commandCheck}
+export emitsh.dsl.{source, unsafeRawSh, unsafeRawExpr}
 export emitsh.dsl.{onTrap, resetTrap, mktempDir}
 export emitsh.ast.{CompilationUnit, Script, Library, Signal}
 export emitsh.compiler.{EmitSh, CompileConfig, ProtectiveOptions, ErrorCode, AuditRule, ScriptError, Nel}

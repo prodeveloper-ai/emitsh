@@ -1,5 +1,6 @@
 package emitsh.test
 
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import emitsh.ast.{AndOr, ArgItem, FnDef, Pipeline, ScopeId, Script, Stmt}
@@ -105,8 +106,15 @@ object ShRunner:
       stubs: Map[String, String] = Map.empty,
   ): ExecResult = withStubs(stubs, shell, env)(shell.run(file :: args, cwd, _, stdin))
 
-  /** Calls `start` with an environment in which the stubs take the place of the programs. */
-  private def withStubs(stubs: Map[String, String], shell: Shell, env: Map[String, String])(
+  /** Calls `start` with an environment in which the stubs take the place of the programs. An argument is any bytes, and `charset` makes
+    * a text of them.
+    */
+  private[test] def withStubs(
+      stubs: Map[String, String],
+      shell: Shell,
+      env: Map[String, String],
+      charset: Charset = UTF_8
+  )(
       start: Map[String, String] => ExecResult
   ): ExecResult =
     if stubs.isEmpty then start(env)
@@ -118,7 +126,7 @@ object ShRunner:
         for (name, body) <- stubs do
           writeProgram(programs.resolve(name), stub(name, body, calls))
         val path = s"$programs:${env.getOrElse("PATH", shell.searchPath)}"
-        start(env + ("PATH" -> path)).copy(stubInvocations = invocations(calls))
+        start(env + ("PATH" -> path)).copy(stubInvocations = invocations(calls, charset))
       }
 
   /** Writes a file that can be run as a program. Tests that run at the same time do not disturb it. */
@@ -149,9 +157,9 @@ object ShRunner:
        |) || exit 125
        |""".stripMargin + body + "\n"
 
-  private def invocations(calls: Path): List[StubInvocation] =
+  private def invocations(calls: Path, charset: Charset): List[StubInvocation] =
     calls.toFile.list.toList.sortBy(_.toInt).map { n =>
-      String(Files.readAllBytes(calls.resolve(n)), UTF_8).split("\u0000", -1).toList.dropRight(1) match
+      String(Files.readAllBytes(calls.resolve(n)), charset).split("\u0000", -1).toList.dropRight(1) match
         case program :: args => StubInvocation(program, args)
         case Nil             => throw AssertionError(s"the stub of call $n was stopped before it noted its arguments")
     }

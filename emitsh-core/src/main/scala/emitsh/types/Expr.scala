@@ -87,6 +87,11 @@ sealed trait ParamRef[+A <: Str] extends Expr[A]:
         s"the word in this expansion of \"$name\" holds $$'$escaped', with a byte that is no character of ASCII, and Bash does not know " +
           "these quotes there. Give the text to a variable with define first, and use that."
       )
+    if Ast.Tree.operand(op).exists(_.parts.exists(_.isInstanceOf[Ast.WordPart.RawExpr])) then
+      throw IllegalArgumentException(
+        s"the word in this expansion of \"$name\" holds raw shell code, and its quotes would mean something else there. Give it to a " +
+          "variable with define first, and use that."
+      )
     new WordExpr(Ast.Word(Ast.WordPart.ParamExpand(target, op)))
 
   /** `${name:+word}`: `word` if the parameter is set and not empty, and otherwise an empty text. */

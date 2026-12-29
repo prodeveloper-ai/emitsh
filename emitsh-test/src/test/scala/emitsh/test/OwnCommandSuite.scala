@@ -2,7 +2,7 @@ package emitsh.test
 
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.*
-import emitsh.ast.{OwnCommand, Pipeline, Stmt, Tree, Word, WordPart}
+import emitsh.ast.{Node, OwnCommand, Pipeline, RawShell, Stmt, Tree, Word, WordPart}
 import externalcaller.Goldens
 
 /** No function can have the name of a command that emitsh writes into scripts, if `OwnCommand` has them all. The goldens hold every
@@ -62,13 +62,22 @@ class OwnCommandSuite extends AnyFunSuite:
   private val Keywords =
     Set("if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}", "case", "esac", "for", "in")
 
-  /** The programs that the author of a script names, and the functions. */
+  /** The programs that the author of a script names, also in raw code, and the functions. */
   private def authors(unit: CompilationUnit[?, ?]): Set[String] =
     val bodies: List[List[Stmt]] = unit match
       case script: Script[?, ?]   => List(script.main)
       case library: Library[?, ?] => library.exports.map(_.body)
     def programs(body: List[Stmt]): Set[String] =
-      Tree.all(body).collect { case Pipeline.Cmd(_, Word(List(WordPart.Lit(name))), _, _) => name }.toSet ++
+      def named(nodes: Iterator[Node]) = nodes.collect {
+        case Pipeline.Cmd(_, Word(List(WordPart.Lit(name))), _, _) => name
+      }.toSet
+      val foreign = Tree.all(body).flatMap {
+        case Pipeline.CallExternFn(name, _, _) => List(name)
+        case Stmt.RawSh(snippet, _)            => named(RawShell.statements(snippet).commands.iterator.map(_.cmd))
+        case WordPart.RawExpr(snippet)         => snippet.split("\\W+").toList
+        case _                                 => Nil
+      }
+      named(Tree.all(body)) ++ foreign ++
         Tree.calls(body).flatMap(fn => programs(fn.body) + fn.name)
     bodies.flatMap(programs).toSet
 end OwnCommandSuite

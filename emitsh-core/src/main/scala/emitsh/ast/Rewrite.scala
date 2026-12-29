@@ -44,6 +44,8 @@ private[emitsh] abstract class Rewrite:
     case Stmt.SetPositional(args)               => Stmt.SetPositional(args.map(item))
     case Stmt.ExecRedirects(redirects)          => Stmt.ExecRedirects(redirects.map(redirect))
     case Stmt.TempDir(prefix, name, scope)      => named(name, scope)(Stmt.TempDir(prefix, _, _))
+    case Stmt.Source(path)                      => Stmt.Source(word(path))
+    case Stmt.RawSh(snippet, calls)             => Stmt.RawSh(snippet, calls.map(part))
     case Stmt.Trap(action, signals)             => Stmt.Trap(statements(action), signals)
     case Stmt.ResetTrap(_)                      => stmt
     case Stmt.Break(_) | Stmt.Continue(_)       => stmt
@@ -121,15 +123,15 @@ private[emitsh] abstract class Rewrite:
   private def word(value: Word): Word = Word(value.parts.map(part))
 
   private def part(p: WordPart): WordPart = p match
-    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.BashSource0 => p
-    case elem: WordPart.ArrayElem                                   => element(elem)
-    case length: WordPart.ArrayLen                                  => arrayLength(length)
-    case name: WordPart.FnName                                      => mention(name)
-    case v: WordPart.VarRef                                         => varRef(v)
-    case s: WordPart.SpecialParam                                   => parameter(s)
-    case e: WordPart.ParamExpand                                    => expansion(e)
-    case WordPart.Capture(commands, status)                         => WordPart.Capture(andOr(commands), status)
-    case WordPart.Arith(expr)                                       => WordPart.Arith(arithmetic(expr))
+    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.BashSource0 | WordPart.RawExpr(_) => p
+    case elem: WordPart.ArrayElem                                                         => element(elem)
+    case length: WordPart.ArrayLen                                                        => arrayLength(length)
+    case name: WordPart.FnName                                                            => mention(name)
+    case v: WordPart.VarRef                                                               => varRef(v)
+    case s: WordPart.SpecialParam                                                         => parameter(s)
+    case e: WordPart.ParamExpand                                                          => expansion(e)
+    case WordPart.Capture(commands, status) => WordPart.Capture(andOr(commands), status)
+    case WordPart.Arith(expr)               => WordPart.Arith(arithmetic(expr))
 
   private def varRef(v: WordPart.VarRef): WordPart.VarRef = v.ownerScopeId match
     case None        => v
@@ -164,6 +166,7 @@ private[emitsh] abstract class Rewrite:
     case ArithExpr.SpecialParam(symbol, of) => ArithExpr.SpecialParam(symbol, of.map(owner))
     case ArithExpr.Expand(part)             => ArithExpr.Expand(part match
         case e: WordPart.ParamExpand => expansion(e)
+        case r: WordPart.RawExpr     => r
         case e: WordPart.ArrayElem   => element(e)
         case l: WordPart.ArrayLen    => arrayLength(l))
     case ArithExpr.BinOp(left, op, right) => ArithExpr.BinOp(arithmetic(left), op, arithmetic(right))

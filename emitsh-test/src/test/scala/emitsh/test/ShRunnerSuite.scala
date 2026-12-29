@@ -57,7 +57,7 @@ class ShRunnerSuite extends AnyFunSuite, ParallelTestExecution:
         assert(result == ExecResult(0, (names ++ names).map(n => s"program $n\n").mkString + "program linked\n", ""))
       }
 
-    test(s"the nodes that no operation makes yet are written as shell (${shell.id})"):
+    test(s"nodes that are made by hand are written as shell (${shell.id})"):
       val result = ShRunner.runScript(
         laterNodes,
         shell,

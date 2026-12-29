@@ -36,6 +36,10 @@ final case class CompileConfig(
     emitCommandGuard: Boolean = false,
     /** Lets a script begin with the `startupCheck` of each capability, and end with status 127 when one fails (FR-29). */
     emitCapabilityGuard: Boolean = false,
+    /** Writes the comment `# emitsh:raw` on the line before `unsafeRawSh`, and before a statement with an `unsafeRawExpr`, so that
+      * whoever reads only the script sees what emitsh has not checked (IR-3).
+      */
+    emitRawOptOutMarkers: Boolean = true,
     /** The audits that this script does without (CR-4). */
     suppressedAudits: Set[AuditRule] = Set.empty,
 ):

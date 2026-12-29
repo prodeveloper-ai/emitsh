@@ -14,7 +14,15 @@ enum SignalTo:
   case Group
 
 /** A script while it runs, for [[ShRunner.runWhile]]. */
-final class Running private[test] (outputs: List[Path], isAlive: () => Boolean, deliver: (Signal, SignalTo) => Unit):
+final class Running private[test] (
+    outputs: List[Path],
+    isAlive: () => Boolean,
+    number: () => Option[Long],
+    deliver: (Signal, SignalTo) => Unit
+):
+  /** The number of its process, which is `$$` in the script. */
+  private[test] def pid: Option[Long] = number()
+
   /** What the script has printed so far, on the standard output and then on the one for errors. */
   def output: String = outputs.filter(Files.exists(_)).map(file => String(Files.readAllBytes(file), UTF_8)).mkString
 
@@ -35,6 +43,15 @@ final class Running private[test] (outputs: List[Path], isAlive: () => Boolean, 
         Thread.sleep(5)
         look()
     look()
+
+  /** Waits for the end of the script, and tells whether it has come in time. */
+  private[test] def hasEnded(seconds: Int): Boolean =
+    val limit = System.nanoTime() + seconds * 1000000000L
+    while isAlive() && System.nanoTime() < limit do Thread.sleep(5)
+    !isAlive()
+
+  /** What the script has printed, as bytes: the standard output and the one for errors. */
+  private[test] def rawOutputs: List[Array[Byte]] = outputs.map(Files.readAllBytes)
 
   /** Sends a signal. */
   def send(signal: Signal, to: SignalTo): Unit =

@@ -68,6 +68,7 @@ private[test] final class ContainerJobs(container: Container):
         val running = Running(
           List(out, err),
           () => !end.isDone,
+          () => number().flatMap(_.toLongOption),
           (signal, to) => ContainerJobs.signal(container, command, number(), signal.toString, to)
         )
         try observe(running)
@@ -121,8 +122,11 @@ private[test] object ContainerJobs:
   def of(container: Container): ContainerJobs =
     open.synchronized(open.getOrElseUpdate(container, ContainerJobs(container)))
 
-  /** Signals have jobs of their own: all others may be waiting for one. */
-  private val signals = TrieMap.empty[Container, ContainerJobs]
+  private val besides = TrieMap.empty[Container, ContainerJobs]
+
+  /** For what is done to a command while it runs, such as a signal. All other places may be taken by commands that wait for one. */
+  def extra(container: Container): ContainerJobs =
+    besides.synchronized(besides.getOrElseUpdate(container, ContainerJobs(container)))
 
   /** Sends a signal to a command that [[run]] has started. The number of a process that has ended can go to another one, so this looks
     * whether the process still is that command.
@@ -139,8 +143,7 @@ private[test] object ContainerJobs:
     ).filter(_ != "1").getOrElse(throw AssertionError("the script has not started yet"))
     val script =
       """case $(tr '\0' ' ' <"/proc/$1/cmdline") in "$2 "*) kill "-$3" "$4$1" ;; *) exit 1 ;; esac"""
-    val jobs = signals.synchronized(signals.getOrElseUpdate(container, ContainerJobs(container)))
-    val sent = jobs.run(
+    val sent = extra(container).run(
       List("sh", "-c", script, "sh", number, command.mkString(" "), signal, if to == SignalTo.Group then "-" else ""),
       Path.of("/"),
       Map.empty,

@@ -3,7 +3,7 @@ package emitsh.target
 import scala.annotation.implicitNotFound
 import scala.util.NotGiven
 import emitsh.ast.{Library, ScopeId, Script}
-import emitsh.dsl.{AndMore, Builder, Namespace, ShFn}
+import emitsh.dsl.{AndMore, Builder, ExternShFn, Namespace, ShFn}
 import emitsh.macros.{Checked, IdentMacro, TypeMacro}
 import emitsh.types.{ParamRef, Str}
 
@@ -131,6 +131,45 @@ final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
       TypeMacro.checkClaimable[Out]("shFnVarargs2"),
     )(body)
 
+  // Functions of other shell code. Their names have no Namespace, because that code has chosen them.
+
+  /** A function without parameters that emitsh has not written, and what its author says that it prints. See [[ExternShFn]]. */
+  inline def externShFn0[Out <: Str](inline name: String): ExternShFn[T, C, Unit, Out] =
+    checkedExternShFn0(IdentMacro.checkFnName[T](name), TypeMacro.checkClaimable[Out]("externShFn0"))
+
+  /** The same with one parameter: `Target.Posix2017.externShFn1[Str, Silent]("log_info")`. */
+  inline def externShFn1[A <: Str, Out <: Str](inline name: String): ExternShFn[T, C, Tuple1[A], Out] =
+    checkedExternShFn1(
+      IdentMacro.checkFnName[T](name),
+      TypeMacro.checkParam[A]("externShFn1"),
+      TypeMacro.checkClaimable[Out]("externShFn1"),
+    )
+
+  /** The same with two parameters. */
+  inline def externShFn2[A1 <: Str, A2 <: Str, Out <: Str](inline name: String): ExternShFn[T, C, (A1, A2), Out] =
+    checkedExternShFn2(
+      IdentMacro.checkFnName[T](name),
+      TypeMacro.checkParam[A1]("externShFn2"),
+      TypeMacro.checkParam[A2]("externShFn2"),
+      TypeMacro.checkClaimable[Out]("externShFn2"),
+    )
+
+  /** The same with three parameters. */
+  inline def externShFn3[A1 <: Str, A2 <: Str, A3 <: Str, Out <: Str](
+      inline name: String
+  ): ExternShFn[T, C, (A1, A2, A3), Out] =
+    checkedExternShFn3(
+      IdentMacro.checkFnName[T](name),
+      TypeMacro.checkParam[A1]("externShFn3"),
+      TypeMacro.checkParam[A2]("externShFn3"),
+      TypeMacro.checkParam[A3]("externShFn3"),
+      TypeMacro.checkClaimable[Out]("externShFn3"),
+    )
+
+  /** The same with any number of texts. */
+  inline def externShFnVarargs[Out <: Str](inline name: String): ExternShFn[T, C, AndMore[Unit], Out] =
+    checkedExternShFnVarargs(IdentMacro.checkFnName[T](name), TypeMacro.checkClaimable[Out]("externShFnVarargs"))
+
   // What the methods above expand to in the caller's code; only their checks can make the tokens.
 
   def checkedShFn0[Out <: Str](name: FnName, out: Prints[Out])(using
@@ -194,6 +233,39 @@ final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
     ShFn.define(this, name, out, n, List(isNumber(a1), isNumber(a2)), takesMore = true)(params =>
       body(params(0), params(1))
     )
+
+  def checkedExternShFn0[Out <: Str](name: FnName, out: Prints[Out]): ExternShFn[T, C, Unit, Out] =
+    ExternShFn.named(name, out)
+
+  def checkedExternShFn1[A <: Str, Out <: Str](
+      name: FnName,
+      a: Takes[A],
+      out: Prints[Out]
+  ): ExternShFn[T, C, Tuple1[A], Out] =
+    val _ = a.proven
+    ExternShFn.named(name, out)
+
+  def checkedExternShFn2[A1 <: Str, A2 <: Str, Out <: Str](
+      name: FnName,
+      a1: Takes[A1],
+      a2: Takes[A2],
+      out: Prints[Out],
+  ): ExternShFn[T, C, (A1, A2), Out] =
+    val _ = List(a1.proven, a2.proven)
+    ExternShFn.named(name, out)
+
+  def checkedExternShFn3[A1 <: Str, A2 <: Str, A3 <: Str, Out <: Str](
+      name: FnName,
+      a1: Takes[A1],
+      a2: Takes[A2],
+      a3: Takes[A3],
+      out: Prints[Out],
+  ): ExternShFn[T, C, (A1, A2, A3), Out] =
+    val _ = List(a1.proven, a2.proven, a3.proven)
+    ExternShFn.named(name, out)
+
+  def checkedExternShFnVarargs[Out <: Str](name: FnName, out: Prints[Out]): ExternShFn[T, C, AndMore[Unit], Out] =
+    ExternShFn.named(name, out)
 
   private type FnName             = Checked[IdentMacro.FnName, String]
   private type Prints[Out <: Str] = Checked[TypeMacro.Claimable[Out], String]

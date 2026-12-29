@@ -81,8 +81,27 @@ lazy val demoLibs = (project in file("examples/demo-libs"))
     Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
   )
 
+/** Benchmark 5: a script that takes the place of an old one. The tests run the old scripts as well. */
+lazy val benchmarkInterop = (project in file("examples/benchmark-interop"))
+  .dependsOn(emitshCore, emitshTest % Test)
+  .settings(
+    name           := "benchmark-interop",
+    publish / skip := true,
+    scalacOptions += "-Werror",
+    libraryDependencies += scalatest,
+    Test / unmanagedResourceDirectories ++= Seq("generated", "legacy").map(baseDirectory.value / _),
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(emitshCore, emitshTest, benchmarkLauncher, benchmarkFlagsConfig, benchmarkBash32, demoLibs)
+  .aggregate(
+    emitshCore,
+    emitshTest,
+    benchmarkLauncher,
+    benchmarkFlagsConfig,
+    benchmarkBash32,
+    demoLibs,
+    benchmarkInterop,
+  )
   .settings(
     name           := "emitsh",
     publish / skip := true,

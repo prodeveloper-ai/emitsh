@@ -39,6 +39,7 @@ private[compiler] final class Statements(
     * @param repeated what the loops around the statement define anywhere: it is there from their second turn on
     * @param canReturn whether the statement is in a function, and not in a subshell inside it, which is a shell of its own
     * @param inTrap whether it is in the action of a trap, which runs when a signal comes, wherever the script is then
+    * @param inCopy whether it is in a subshell, which alone ends where Bash gives up on a statement
     */
   private final case class State(
       visible: Map[Handle, Int] = Map.empty,
@@ -50,6 +51,7 @@ private[compiler] final class Statements(
       repeated: Set[String] = Set.empty,
       canReturn: Boolean = false,
       inTrap: Boolean = false,
+      inCopy: Boolean = false,
   )
 
   /** A text that is being checked: how many loops are around the definition of its variable, and around the check. */
@@ -136,8 +138,13 @@ private[compiler] final class Statements(
       )
 
   private def moves(body: List[Stmt]): Option[String] = Tree.all(body).collectFirst:
-    case Stmt.Shift(_)                                                  => "shift"
-    case Stmt.SetPositional(_)                                          => "setArgs"
+    case Stmt.Shift(_)         => "shift"
+    case Stmt.SetPositional(_) => "setArgs"
+    case raw: Stmt.RawSh
+        if Invocation.in(raw).exists(c =>
+          c.name.contains("shift") || c.name.contains("set") && setsArguments(c.args)
+        ) =>
+      "unsafeRawSh"
     case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("shift") => "cmd(\"shift\")"
     case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("set") && setsArguments(Invocation.of(cmd).args) =>
       "cmd(\"set\", ...)"
@@ -295,7 +302,7 @@ private[compiler] final class Statements(
       before
     case Stmt.Subshell(body, redirects) =>
       words(redirects, before)
-      block(body, before.copy(outside = before.loops, foreign = before.jobs, canReturn = false))
+      block(body, before.copy(outside = before.loops, foreign = before.jobs, canReturn = false, inCopy = true))
       before
     case Stmt.Group(body, redirects) =>
       words(redirects, before)
@@ -312,6 +319,14 @@ private[compiler] final class Statements(
       declared(name, scopeId, before.copy(unchecked = before.unchecked - name))
     case Stmt.Trap(action, _) =>
       block(action, before.copy(outside = before.loops, canReturn = false, inTrap = true))
+      before
+    case Stmt.Source(path) =>
+      words(List(path), before)
+      foreignInFallback(stmt, before)
+      before
+    case Stmt.RawSh(_, calls) =>
+      words(calls, before)
+      foreignInFallback(stmt, before)
       before
     case Stmt.ResetTrap(_) => before
     case Stmt.Wait(pids)   =>
@@ -426,8 +441,32 @@ private[compiler] final class Statements(
         )
     case NumFallback.Default(prelude, value) => words(List(value), run(prelude, before))
 
+  /** What emitsh has not written can divide by zero, and a number would then stay the text that it is while it is checked. */
+  private def foreignInFallback(node: Node, before: State): Unit =
+    if before.unchecked.nonEmpty && !before.inCopy then
+      val what = node match
+        case Pipeline.CallFn(fn, _, _)                           => foreignCalls.get(fn.name)
+        case WordPart.RawExpr(text) if RawShell.calculates(text) => Some("unsafeRawExpr")
+        // A plain command that reads commands stays the author's to answer for.
+        case _: Pipeline.Cmd => None
+        case _               => Foreign.foreign(node)
+      for found <- what do
+        val held = before.unchecked.keys.toList.sorted.map(n => s"\"$n\"").mkString(" and ")
+        once(
+          ErrorCode.NonTerminatingFallback,
+          s"the fallback of parseNum runs $found, which ${emitsh.Product.name} has not written. At a division by zero in it Bash would leave the " +
+            s"whole fallback and go on after it, and $held would hold a text that is no number",
+          "Put it into subshell { ... } there, which alone would end, or run it before the parseNum.",
+        )
+
+  private lazy val foreignCalls = Foreign.foreignCalls(functions)
+
   /** Checks words, commands and the like, and everything inside. */
-  private def words(nodes: List[Node], before: State): Unit = Tree.all(nodes).foreach:
+  private def words(nodes: List[Node], before: State): Unit =
+    if before.unchecked.nonEmpty then Runs.shells(nodes)._1.foreach(foreignInFallback(_, before))
+    Tree.all(nodes).foreach(word(_, before))
+
+  private def word(node: Node, before: State): Unit = node match
     case ArithExpr.BinOp(_, "/" | "%", ArithExpr.Lit("0")) =>
       error(
         ErrorCode.DivisionByZero,
@@ -536,7 +575,8 @@ private[compiler] final class Statements(
     Startup.canStop(nodes, nounset = true) || Tree.all(nodes).exists:
       case Stmt.Exit(_)      => true
       case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "exec"))
-      case _                 => false
+      case Pipeline.CallExternFn(_, _, _) | Stmt.RawSh(_, _) | Stmt.Source(_) => true
+      case _                                                                  => false
 
   private def ignoresFailure(commands: AndOr): Boolean = commands match
     case AndOr.Or(_, AndOr.Single(Pipeline.Cmd(Nil, program, Nil, Nil))) => program == OwnCommand.True.word
@@ -587,6 +627,7 @@ private[compiler] final class Statements(
     case Stmt.Trap(action, _)               => commandsOf(action, prints)
     case Stmt.ArrayDecl(_, _, _, _) | Stmt.ArrayAppend(_, _, _) | Stmt.ArraySet(_, _, _, _) => Nil
     case Stmt.TempDir(_, _, _) | Stmt.ResetTrap(_) | Stmt.SaveLastStatus(_, _, _)           => Nil
+    case Stmt.Source(_) | Stmt.RawSh(_, _)                                                  => Nil
     case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_)             => Nil
     case Stmt.SetPositional(_) | Stmt.ExecRedirects(_)                                      => Nil
     case Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_)                   => Nil
@@ -698,6 +739,7 @@ private[compiler] final class Statements(
     case WordPart.ParamExpand(_, ParamOp.Alt(word))           => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) => maybeNoValue(word)
     case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0   => true
+    case WordPart.RawExpr(_)                                  => true
     // The author has accepted a failure in it.
     case WordPart.Capture(_, _)                             => false
     case division: ArithExpr.BinOp if isUncertain(division) => true

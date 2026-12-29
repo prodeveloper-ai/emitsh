@@ -11,6 +11,7 @@ import emitsh.target.TargetId
   * @param viaBuiltin whether one of the words before the name is `builtin`
   * @param isQuestion whether it is `command -v` or `command -V`, which runs nothing and says what `args` are
   * @param ignoresPath whether it is `command -p`, which looks where the system has its programs and not in PATH
+  * @param isRaw whether raw code stands where the name should
   */
 private[emitsh] final case class Invocation(
     name: Option[String],
@@ -18,7 +19,17 @@ private[emitsh] final case class Invocation(
     viaBuiltin: Boolean,
     isQuestion: Boolean,
     ignoresPath: Boolean,
+    isRaw: Boolean = false,
 ):
+  /** Whether a builtin that can change the shell gets raw code, which can be any words, among the arguments that say what it does. */
+  def changesByRawCode: Boolean =
+    def isRaw(arg: ArgItem) = Tree.all(List(arg)).exists { case WordPart.RawExpr(_) => true; case _ => false }
+    name match
+      // After the format they are texts to print.
+      case Some("printf") => args.find(!_.literal.contains("--")).exists(isRaw)
+      case Some(command)  => Invocation.Changes(command) && args.exists(isRaw)
+      case None           => false
+
   /** The variables that a builtin of the shell sets, removes or exports because its arguments name them. */
   def variables: List[String] = name match
     case Some("read")                  => if named("dinNptu", "a").isEmpty then List("REPLY") else named("dinNptu", "a")
@@ -106,6 +117,17 @@ private[emitsh] final case class Invocation(
   def assignsCapture: Boolean = name.exists(Invocation.Assigns) && Tree.all(args).exists:
     case WordPart.Capture(_, _) => true
     case _                      => false
+
+  /** What a declaration in raw code does to every later value of its variables, also to those that emitsh gives them. */
+  def lastingRisk: Option[String] =
+    val found = options("")
+    name.filter(Invocation.Declares - "unset" - "export").flatMap: command =>
+      if found.letters.contains('i') then Some(s"$command -i")
+      else if found.letters.contains('n') then Some(s"$command -n")
+      // Options that only the running script knows. A `name=value` is none.
+      else if !found.isOver && found.rest.exists(arg => arg.literal.isEmpty && Invocation.variable(arg).isEmpty) then
+        Some(s"$command with an option that only the running script knows")
+      else None
 
   /** The program that `exec` puts in the place of the shell. */
   def replacement: Option[String] =
@@ -212,7 +234,12 @@ private[emitsh] final case class TrapChange(signals: List[Option[String]], sets:
 
 private[emitsh] object Invocation:
   private val Identifier = "[A-Za-z_][A-Za-z0-9_]*".r
-  private val Declares   = Set("unset", "export", "readonly", "declare", "typeset", "local")
+  private val Changes    = Set(
+    "alias", "cd", "declare", "enable", "eval", "exec", "export", "getopts", "let", "local", "mapfile", "read",
+    "readarray", "readonly",
+    "set", "shift", "shopt", "test", "[", "trap", "typeset", "unalias", "unset", "wait", ".", "source",
+  )
+  private val Declares = Set("unset", "export", "readonly", "declare", "typeset", "local")
 
   /** The variable in `name`, `name=value`, `name+=value` or `name[index]`, where a value can be known only to the running script. */
   private val Named = "(?s)([A-Za-z_][A-Za-z0-9_]*)(?:\\[.*|\\+?=.*)?".r
@@ -267,6 +294,12 @@ private[emitsh] object Invocation:
     case ArgItem.Single(Word(WordPart.Lit(written) :: _)) if written.nonEmpty => written.startsWith("-")
     case _                                                                    => true
 
+  /** The commands that this node runs itself, those in raw code as well. */
+  def in(node: Node): List[Invocation] = node match
+    case cmd: Pipeline.Cmd      => List(of(cmd))
+    case Stmt.RawSh(snippet, _) => RawShell.statements(snippet).invocations
+    case _                      => Nil
+
   def of(command: Pipeline.Cmd): Invocation =
     through(ArgItem.Single(command.program) :: command.args, viaBuiltin = false, ignoresPath = false)
 
@@ -280,7 +313,9 @@ private[emitsh] object Invocation:
         if letters.contains('v') || letters.contains('V') then
           Invocation(Some("command"), afterDashes(rest), viaBuiltin, isQuestion = true, isPathIgnored)
         else through(afterDashes(rest), viaBuiltin, isPathIgnored)
-      case name => Invocation(name, words.drop(1), viaBuiltin, isQuestion = false, ignoresPath)
+      case name =>
+        val isRaw = Tree.all(words.take(1)).exists { case WordPart.RawExpr(_) => true; case _ => false }
+        Invocation(name, words.drop(1), viaBuiltin, isQuestion = false, ignoresPath, isRaw)
 
   private def afterDashes(words: List[ArgItem]): List[ArgItem] =
     if words.headOption.flatMap(_.literal).contains("--") then words.tail else words

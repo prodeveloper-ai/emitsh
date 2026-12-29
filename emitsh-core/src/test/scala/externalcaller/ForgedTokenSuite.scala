@@ -7,7 +7,7 @@ import emitsh.bash32.{checkedAnsiC, checkedDefineArray, checkedDefineReadNul, ch
 import emitsh.dsl.{
   checkedArg, checkedBackground, checkedDefine, checkedDefineLastStatus, checkedDefineRead, checkedDivision,
   checkedEnvVar, checkedForEach,
-  checkedHereDocExpanded, checkedHereDocLiteral, checkedReturn, checkedWhileRead,
+  checkedHereDocExpanded, checkedHereDocLiteral, checkedRawExpr, checkedReturn, checkedWhileRead,
 }
 import emitsh.types.NumArg
 import emitsh.macros.{Checked, IdentMacro, LiteralMacro, TypeMacro}
@@ -27,6 +27,7 @@ object Forged:
   val claimable: Checked[TypeMacro.Claimable[Num], String]                               = claimable
   val kind: Checked[TypeMacro.Kind[Num], String]                                         = kind
   val param: Checked[TypeMacro.Param[Num], String]                                       = param
+  val raw: Checked[TypeMacro.Raw[Num], String]                                           = raw
   val divisor: Checked[LiteralMacro.Divisor, NumArg]                                     = divisor
   val exports: Checked[TypeMacro.LibraryExports, Seq[ShFn[Posix2017, Capability, ?, ?]]] = exports
   // An Int is never null: this one is 0, a valid status.
@@ -66,6 +67,9 @@ class ForgedTokenSuite extends AnyFunSuite:
     refused(Target.Posix2017.checkedShFn1(name, Forged.param, out)(_ => ()))
     refused(Target.Posix2017.checkedShFnVarargs1(name, Forged.param, out)(_ => ()))
     refused(Target.Posix2017.checkedShFn0(name, Forged.claimable)(()))
+    refused(Target.Posix2017.checkedExternShFn0(Forged.function, out))
+    refused(Target.Posix2017.checkedExternShFn0(name, Forged.claimable))
+    refused(checkedRawExpr(Forged.raw, "3"))
     refused(Target.Bash32.script(checkedDefineArray[String, Str](Forged.variable, TypeMacro.kindOf[Str], "x")))
     refused(Target.Bash32.script(checkedDefineArray[Int, Num](IdentMacro.checkVarName[Bash32]("n"), Forged.kind, 1)))
     refused(Target.Bash32.script(emitsh.run(echo(checkedAnsiC(Forged.ansiC)))))

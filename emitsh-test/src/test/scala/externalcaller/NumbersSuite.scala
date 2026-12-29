@@ -6,7 +6,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import org.scalatest.ParallelTestExecution
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.*
-import emitsh.test.{ExecResult, HostAssert, Shell, ShellMatrix, ShRunner, TempDir}
+import emitsh.test.{Adversarial, ExecResult, HostAssert, Shell, ShellMatrix, ShRunner, TempDir}
 
 /** Text from outside becomes a number only through a check in the script, and only a number that is not zero divides
   * (SR-10, FR-3). What the types say about it is in `NumberTypesSuite` of emitsh-core.
@@ -145,58 +145,11 @@ class NumbersSuite extends AnyFunSuite, ParallelTestExecution:
         )
 
 object NumbersSuite:
-  private val attack = "n[$(echo RAN >&2)]"
-
   /** What a caller can pass: integers, texts that only look like them, and texts that Bash would run. */
-  val texts: List[String] = List(
-    "0",
-    "5",
-    "-5",
-    "-0",
-    "123456789",
-    attack,
-    s"1+$attack",
-    s"-$attack",
-    s"5 $attack",
-    "x=5",
-    "n",
-    "SHLVL",
-    "",
-    "-",
-    "--5",
-    "+5",
-    "- 5",
-    "010",
-    "08",
-    "-010",
-    "00",
-    "0x10",
-    "2#1",
-    "1e3",
-    "1.5",
-    "1 2",
-    "1\n2",
-    "5\n",
-    "\n5",
-    " 5",
-    "5 ",
-    "\t5",
-    "5\r",
-    "1,000",
-    "*",
-    "?",
-    "[0-9]",
-    "\\5",
-    "'5'",
-    "\u0663",
-    "1\u0663",
-    "\uff15",
-    "5)",
-    "5;;",
-  )
+  val texts: List[String] = Adversarial.integers ++ Adversarial.notIntegers
 
-  val paddedTexts: List[String] =
-    texts ++ List(" 5", "5 ", " \t 5\t ", "\t-5 ", " ", "\n5", "5\n", " 1 2 ", " 010 ", s" $attack ")
+  val paddedTexts: List[String] = texts ++ Adversarial.paddedIntegers ++
+    List(" ", " 1 2 ", " 010 ", s" ${Adversarial.notIntegers.head} ")
 
   private def isInteger(text: String): Boolean = text.matches("-?(0|[1-9][0-9]*)")
 
@@ -212,6 +165,7 @@ object NumbersSuite:
       val all  = ShRunner.runFile(each.toString, shell, dir, texts, env)
       val runs = all.stdout.split("\u0002").toList.map(_.split("\u0001", 2)).map(r => (r(1).toInt, r(0)))
       assert(all.exitCode == 0 && runs.size == texts.size, all.toString)
+      Adversarial.assertUntouched(dir)
       runs
     }
 

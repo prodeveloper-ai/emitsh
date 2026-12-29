@@ -56,7 +56,9 @@ private[compiler] object Startup:
       val end      = ") </dev/null >/dev/null 2>&1 || " +
         s"$Missing ${Render.literal(s"needs the capability ${check.capability}")}"
       // The line that ends a here-document holds nothing else.
-      if commands.contains('\n') then List("(", s"${config.indent}$commands", end) else List(s"($commands$end")
+      val lines =
+        if commands.contains('\n') then List("(", s"${config.indent}$commands", end) else List(s"($commands$end")
+      if config.emitRawOptOutMarkers && Render.isRaw(Stmt.Run(check.commands)) then Render.RawMarker :: lines else lines
     if checks.isEmpty then Nil
     else if commandGuard(code, config).isEmpty then missing(config) ::: checks
     else checks
@@ -94,8 +96,12 @@ private[compiler] object Startup:
       case Stmt.SaveLastStatus(name, _, _)                                          => name == variable
       case Pipeline.ReadInto(name, _, _, _, _)                                      => name == variable
       case WordPart.ParamExpand(WordPart.VarRef(name, _), ParamOp.AssignDefault(_)) => name == variable
-      case cmd: Pipeline.Cmd => Invocation.of(cmd).variables.contains(variable)
-      case _                 => false
+      case cmd: Pipeline.Cmd      => Invocation.of(cmd).variables.contains(variable)
+      case Stmt.RawSh(snippet, _) =>
+        val raw = RawShell.statements(snippet)
+        raw.assigned(variable) || raw.invocations.exists(_.variables.contains(variable))
+      case WordPart.RawExpr(snippet) => RawShell.assigns(snippet) && snippet.contains(variable)
+      case _                         => false
 
   /** The commands that every shell of the targets runs itself. */
   private val Builtins: Set[String] = IdentMacro.SpecialBuiltins ++ Set(
@@ -117,8 +123,9 @@ private[compiler] object Startup:
             s"""${tab}case $$$name in $pattern) rm -rf -- "$$$name" || : ;; esac"""
           )
           (folders.map((name, _) => s"$name=''"), remove)
-      val marks   = marksEnd(code, config)
-      val newPath = code.bodies.exists(changesPath)
+      val marks = marksEnd(code, config)
+      // Code that emitsh has not written could change it as well.
+      val newPath = code.bodies.exists(body => changesPath(body) || Tree.all(body).exists(Foreign.foreign(_).isDefined))
       "# Removes the temporary folders when the script ends, or a signal ends it." ::
         nothingYet :::
         (if marks then List(s"$Ended=''") else Nil) :::
@@ -172,7 +179,8 @@ private[compiler] object Startup:
     code.tempDirs.nonEmpty && canStop(code.bodies.flatten, config.protectiveOptions.nounset) &&
       !Tree.all(code.bodies.flatten).exists:
         case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "eval", ".", "source"))
-        case _                 => false
+        case Stmt.RawSh(_, _) | Stmt.Source(_) | Pipeline.CallExternFn(_, _, _) => true
+        case _                                                                  => false
 
   /** Whether the shell can stop at a value that is not there, and not in a copy of itself, which ends with a status that counts. */
   @tailrec
@@ -181,6 +189,7 @@ private[compiler] object Startup:
     case WordPart.VarRef(_, None) :: _ if nounset                                                         => true
     case WordPart.SpecialParam(symbol, None) :: _ if nounset && symbol != "0" && symbol.forall(_.isDigit) => true
     case (WordPart.ArrayElem(_, _, _) | WordPart.BashSource0) :: _ if nounset                             => true
+    case WordPart.RawExpr(_) :: _                                                                         => true
     case WordPart.ParamExpand(_, ParamOp.OrFail(_)) :: _                                                  => true
     case WordPart.ParamExpand(_, ParamOp.Default(_, word)) :: rest      => canStop(word :: rest, nounset)
     case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) :: rest   => canStop(word :: rest, nounset)

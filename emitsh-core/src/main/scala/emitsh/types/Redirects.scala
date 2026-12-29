@@ -28,6 +28,8 @@ private[emitsh] object HereDoc:
       refuse(
         s"this here-document holds $$'$escaped', with a byte that is no character of ASCII, and Bash does not know these quotes there."
       )
+    if body.parts.exists(_.isInstanceOf[WordPart.RawExpr]) then
+      refuse("this here-document holds raw shell code, and its quotes would be a part of the text there.")
     if texts(body).exists(_.contains('\u0001')) then
       refuse("this here-document holds the character U+0001, which Bash 3.2 drops there.")
     for case WordPart.ParamExpand(_, op) <- nodes; word <- Ast.Tree.operand(op); text <- texts(word) do
@@ -52,7 +54,10 @@ private[emitsh] object HereDoc:
     case WordPart.Lit(text)      => text
     case WordPart.AnsiC(escaped) => Ast.AnsiC.decode(escaped).getOrElse("")
   }
+
+  /** The texts in these commands, and raw code, which can hold a here-document of its own. */
   private def literals(node: Ast.Node): Iterator[String] = Ast.Tree.all(List(node)).collect {
+    case WordPart.RawExpr(text)  => text
     case WordPart.Lit(text)      => text
     case WordPart.AnsiC(escaped) => Ast.AnsiC.decode(escaped).getOrElse("")
   }

@@ -445,7 +445,8 @@ adversarial input corpus across all pinned shells, and Benchmark 5.
 
 - **Deliverables:**
   1. Legacy interop & explicit opt-outs (`IR-2`, `IR-3`):
-     - `source(path)` emitting `. "$path"`.
+     - `source(path)` emitting `. "$path"`, always with a slash in the path, because
+       the shell searches `PATH` for a name without one.
      - Distinct `ExternShFn[-ReqT, -ReqC, Args, +Out]` (`externShFn0..3`,
        `externShFnVarargs`, un-namespaced, non-exportable in `Target.library`,
        excluded from `emitCommandGuard`).
