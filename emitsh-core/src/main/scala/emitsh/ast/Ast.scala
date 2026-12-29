@@ -20,7 +20,29 @@ private[emitsh] enum ArithExpr:
   /** Always a variable of the script: what comes from outside is no number until parseNum has checked it. */
   case VarRef(name: String, ownerScopeId: ScopeId)
   case SpecialParam(symbol: String)
+
+  /** `${#v}`, `${n:-0}`: an expansion that gives a number. */
+  case Expand(part: WordPart.ParamExpand)
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
+
+/** What `${...}` does with a parameter. `colon` treats an empty value as one that is not set. */
+private[emitsh] enum ParamOp:
+  case Default(colon: Boolean, word: Word)
+  case Alt(word: Word)
+
+  /** Ends the shell with this message. */
+  case OrFail(message: Word)
+
+  /** Gives the variable the value as well. */
+  case AssignDefault(word: Word)
+  case Strip(prefix: Boolean, longest: Boolean, pattern: CasePattern)
+  case Length
+
+/** A pattern of `case`, and of the expansions that strip a text. */
+private[emitsh] enum CasePattern:
+  /** `*`, `?` and `[...]` match, and everything else stands for itself. */
+  case Glob(pattern: String)
+  case Literal(value: String)
 
 /** What a shell word is made of. */
 private[emitsh] enum WordPart:
@@ -31,7 +53,12 @@ private[emitsh] enum WordPart:
 
   /** `$1`, `$#`, `$$` and the like, without the dollar sign. */
   case SpecialParam(symbol: String)
-  case Capture(andOr: AndOr)
+
+  /** `target` is a variable, or the number of an argument. */
+  case ParamExpand(target: WordPart.VarRef | Int, op: ParamOp)
+
+  /** `$(...)`. `anyPipe` says that the author accepts that the shell may not report a command that fails in a pipe. */
+  case Capture(andOr: AndOr, anyPipe: Boolean)
   case Arith(expr: ArithExpr)
 
 /** One shell word: it reaches a command as one argument, whatever it holds. */
@@ -78,6 +105,9 @@ private[emitsh] enum Redirect:
   case Dup(from: Fd, to: Fd, isInput: Boolean = false)
   case Close(fd: Fd)
 
+  /** Left is a text in which nothing is expanded, and Right one in which the values are. */
+  case HereDoc(fd: Fd, delimiter: String, body: Either[String, Word])
+
 /** A command that can have redirections of its own. */
 private[emitsh] sealed trait Redirectable:
   this: Pipeline =>
@@ -109,6 +139,28 @@ private[emitsh] enum AndOr:
   case And(left: AndOr, right: AndOr)
   case Or(left: AndOr, right: AndOr)
 
+/** How `[` compares two numbers. */
+private[emitsh] enum NumOp(val flag: String):
+  case Eq extends NumOp("-eq")
+  case Ne extends NumOp("-ne")
+  case Lt extends NumOp("-lt")
+  case Le extends NumOp("-le")
+  case Gt extends NumOp("-gt")
+  case Ge extends NumOp("-ge")
+
+/** What an `if` or a loop asks. */
+private[emitsh] enum Cond:
+  /** `[ -d path ]`; `flag` holds the dash. */
+  case FileTest(flag: String, path: Word)
+  case StrTest(flag: String, word: Word)
+  case StrCmp(left: Word, eq: Boolean, right: Word)
+
+  case NumCmp(left: Word, op: NumOp, right: Word)
+  case Succeeds(andOr: AndOr)
+  case Not(inner: Cond)
+  case And(left: Cond, right: Cond)
+  case Or(left: Cond, right: Cond)
+
 /** What a variable gets. */
 private[emitsh] enum AssignRhs:
   /** `fallback` runs when a command in `word` fails. */
@@ -137,5 +189,32 @@ private[emitsh] enum Stmt:
   /** `name=$?`, which declares the variable if `isDecl`. A statement, because every command overwrites `$?`. */
   case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean)
 
+  /** `export NAME`, apart from any assignment. `ownerScopeId` is None for a variable of the environment. */
+  case ExportVar(name: String, ownerScopeId: Option[ScopeId])
+  case UnsetEnv(name: String)
+
+  // The redirections of a compound statement stand after the word that closes it.
+  case If(branches: List[(Cond, List[Stmt])], elseBody: List[Stmt], redirects: List[Redirect])
+  case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
+  case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
+
+  /** The variable belongs to the scope of the body. */
+  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect])
+  case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
+  case Subshell(body: List[Stmt], redirects: List[Redirect])
+  case Group(body: List[Stmt], redirects: List[Redirect])
+
+  /** `commands &`, and `pidVar=$!`, which declares the variable. */
+  case Background(andOr: AndOr, pidVar: String, scopeId: ScopeId)
+  case Wait(pids: List[Word])
+  case Shift(count: Option[Word])
+  case SetPositional(args: List[ArgItem])
+  case ExecRedirects(redirects: List[Redirect])
+
+  /** None is the innermost loop. */
+  case Break(levels: Option[Int])
+  case Continue(levels: Option[Int])
+
   /** Left is a status known here, and Right one that the shell knows. */
   case Exit(code: Either[Int, Word])
+  case Return(code: Either[Int, Word])

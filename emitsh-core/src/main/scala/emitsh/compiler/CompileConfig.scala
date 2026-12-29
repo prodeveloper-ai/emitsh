@@ -1,5 +1,7 @@
 package emitsh.compiler
 
+import emitsh.target.TargetId
+
 /** The options that a script sets for its shell at the start (CR-5). */
 final case class ProtectiveOptions(
     /** `-e`: the script ends when a command fails. */
@@ -10,7 +12,8 @@ final case class ProtectiveOptions(
       * option.
       */
     pipefail: Option[Boolean] = None,
-)
+):
+  private[compiler] def hasPipefail(target: TargetId): Boolean = pipefail.getOrElse(target != TargetId.Posix2017)
 
 /** How the generated shell looks. */
 final case class CompileConfig(
@@ -18,6 +21,10 @@ final case class CompileConfig(
     /** The comment that names the target and the capabilities: `# emitsh: target=posix-2017` (PR-2). */
     emitPortabilityHeader: Boolean = true,
     protectiveOptions: ProtectiveOptions = ProtectiveOptions(),
+    /** Leaves out the variables that nothing reads, unless giving them their value does something. None is on for a script. */
+    deadCodeElimination: Option[Boolean] = None,
+    /** Refuses a script with such a variable. */
+    failOnUnusedPureVars: Boolean = false,
 )
 
 object CompileConfig:

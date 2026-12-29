@@ -21,6 +21,21 @@ class ShellMatrixSuite extends AnyFunSuite:
         assert(result == ExecResult(7, s"<a b><><*><x  $$y><typed in><$dir>", "oops\n"))
       }
 
+    test(s"${shell.id}: any status and any value of a variable come through"):
+      TempDir("emitsh values") { dir =>
+        def run(text: String, env: (String, String)*) =
+          shell.run(List(Files.write(dir.resolve("s.sh"), text.getBytes("UTF-8")).toString), dir, env.toMap)
+        assert(run("exit 255\n").exitCode == 255)
+        assert(run("printf '%s' \"$V|${UNKNOWN-unset}\"", "V" -> "a='b' \"\\\n").stdout == "a='b' \"\\\n|unset")
+      }
+
+    test(s"${shell.id}: a script in a container can trap every signal, and has a process group of its own"):
+      assume(shell.container.nonEmpty, "the shell runs on this machine")
+      TempDir("emitsh group") { dir =>
+        val script = Files.write(dir.resolve("s.sh"), "for s in INT QUIT PIPE TERM; do trap \"echo $s\" $s; kill -$s $$; done\nread -r pid name state parent group rest </proc/$$/stat\necho $((group - $$))\n".getBytes("UTF-8"))
+        assert(shell.run(List(script.toString), dir) == ExecResult(0, "INT\nQUIT\nPIPE\nTERM\n0\n", ""))
+      }
+
   test("the pinned dash of Ubuntu 24.04 refuses pipefail, which ShellCheck lets pass as sh"):
     assume(ShellMatrix.isPinned, "needs the pinned shells")
     TempDir("emitsh-oracle") { dir =>

@@ -20,8 +20,8 @@ class CompileSuite extends AnyFunSuite:
     assume(ShellMatrix.isPinned || ShellCheck.isAvailable, "there is no ShellCheck on this machine")
     TempDir("emitsh-golden") { dir =>
       // `commands` has what ShellCheck suspects, on purpose: a redirection order, a program called `if`, a
-      // printf without values. ExecutionSuite and ShRunnerSuite run these forms.
-      val scripts = Goldens.all.filterNot(_.name == "commands")
+      // printf without values. And it advises against `read` without -r, which readLineRaw is for. ExecutionSuite and ShRunnerSuite run these forms.
+      val scripts = Goldens.all.filterNot(g => Set("commands", "reading with backslashes")(g.name))
       for (dialect, chosen) <- scripts.groupBy(g => if g.shell.startsWith("#!/bin/sh") then "sh" else "bash") do
         val files = chosen.map(g => Files.write(dir.resolve(s"${g.name}.sh"), g.shell.getBytes("UTF-8")))
         val found = ShellCheck.check(dialect, files*).get
@@ -128,6 +128,39 @@ class CompileSuite extends AnyFunSuite:
       emitsh.run(cmd("tool").withEnv("CFG", capture(cmd("env")).unsafeInline).withEnv("HOME", "/tmp/fake"))
     })
 
+  test("SR-10: a here-document that reads a variable of its command is refused, as Bash 3.2 gives it the new value"):
+    def script(body: Var[Num] => Builder[Posix2017, Capability] ?=> Any) =
+      HostAssert.assertCompiles(Target.Posix2017.script { val n = define("n", 1); val _ = body(n); emitsh.run(cmd("a", n)) })
+    def tool                = cmd("cat").withEnv("X", "1").withEnv("n", arg[Str](1))
+    def doc(text: Expr[Str]) = hereDocExpanded("EOF", text)
+    val reads = List[Var[Num] => Expr[Str]](n => n, n => n + 1, n => str"a $n", n => n.length, n => n.orDefault(2), n => arg[Str](2).orDefault(n))
+    for text <- reads do
+      for use <- List[Expr[Str] => Any](
+          t => tool.hereDoc(doc(t)), t => tool.redirectFd(Redirect.hereDoc(doc(t))), t => tool.redirectFd(Redirect.hereDoc(3, doc(t))),
+          t => tool.discardAll.hereDoc(doc(t)), t => tool.stderrToStdout.hereDoc(doc(t)), t => tool.stderrToStdout.redirectFd(Redirect.hereDoc(doc(t))),
+          t => tool.discardAll.redirectFd(Redirect.hereDoc(doc(t))), t => tool.stdinFrom(path("f")).hereDoc(doc(t)),
+        )
+      do
+        val said = refusal(script(n => use(text(n))))
+        assert(said.contains("the here-document of this command reads \"n\"") && said.contains("define"), said)
+      script(n => emitsh.run(cmd("cat").withEnv("m", arg[Str](1)).hereDoc(doc(text(n)))))
+      script(n => emitsh.run(cmd("cat").hereDoc(doc(text(n)))))
+    // Every program in a capture gets the variable, in Bash 3.2 only.
+    val inside = capture(cmd("env")).unsafeInline
+    assert(refusal(tool.hereDoc(doc(inside))).contains("holds a capture"))
+    assert(refusal(tool.redirectStdout(path("/") / inside)).contains("holds a capture"))
+    assert(refusal(tool.redirectFd(Redirect.write(3, path("/") / inside))).contains("holds a capture"))
+    script(n => emitsh.run(tool.redirectStdout(path("/") / n)))
+    script(_ => emitsh.run(cmd("cat").hereDoc(doc(inside)).redirectStdout(path("/") / inside)))
+
+  test("a here-document of readLine that depends on IFS is refused, as Bash 3.2 has it empty there"):
+    val line = emitsh.Fixtures.textVar
+    val all  = capture(cmd("a", allArgs)).unsafeInline
+    assert(refusal(readLine(line).hereDoc(hereDocExpanded("EOF", envVar[Str]("IFS")))).contains("reads \"IFS\""))
+    readLineRaw(line).hereDoc(hereDocExpanded("EOF", envVar[Str]("IFS")))
+    readLine(line).hereDoc(hereDocExpanded("EOF", all))
+    readLine(line).hereDoc(hereDocExpanded("EOF", arg[Str](1)))
+
   test("FR-6: a variable for `builtin` is refused, as nothing stops it from staying in the script"):
     assert(refusal(cmd("builtin", "eval", ":").withEnv("V", "x")).contains("bash --posix"))
 
@@ -160,7 +193,7 @@ class CompileSuite extends AnyFunSuite:
     assert(intercept[IllegalArgumentException](arg[Path](0)).getMessage.contains("scriptPath"))
 
   test("every error code has an id of its own, in order"):
-    assert(ErrorCode.values.map(_.id).toList == (1 to 22).map(n => f"ES$n%03d").toList)
+    assert(ErrorCode.values.map(_.id).toList == (1 to 23).map(n => f"ES$n%03d").toList)
 
 object CompileSuite:
   extension (e: Expr[Str]) private def printed = printf("%s", e)

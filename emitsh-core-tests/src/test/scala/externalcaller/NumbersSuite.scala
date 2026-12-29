@@ -140,9 +140,12 @@ class NumbersSuite extends AnyFunSuite, CompileChecks, ParallelTestExecution:
 
   test("ES020: an orElse of parseNum that lets the script go on is refused"):
     for (name, body) <- goesOn do
-      val errors = HostAssert.assertFailsWith(script(define("n", parseNum(arg[Str](1)) orElse body)), ErrorCode.NonTerminatingFallback)
-      assert(errors.head.message.contains("\"n\" would hold a text that is no number"), name)
-      HostAssert.assertHint(errors, ErrorCode.NonTerminatingFallback, "End the block with exit(1). To go on with another number, use orDefault")
+      val unreachable = if name == "exit before the end" then List(ErrorCode.UnreachableStmt) else Nil
+      val errors = HostAssert.assertFailsWith(
+        script(define("n", parseNum(arg[Str](1)) orElse body)), ErrorCode.NonTerminatingFallback :: unreachable*)
+      assert(errors.last.message.contains("\"n\" would hold a text that is no number"), name)
+      HostAssert.assertHint(errors, ErrorCode.NonTerminatingFallback, if name == "exit with a status that Bash could skip" then "Give the result of the division to a variable"
+        else "End the block with exit(1). To go on with another number, use orDefault")
     HostAssert.assertCompiles(script(define("n", parseNum(arg[Str](1)) orElse { emitsh.run(falseCmd); emitsh.exit(argCount) })))
 
   test("ES020: a default that Bash could skip is refused"):

@@ -20,9 +20,12 @@ object EmitSh:
     try
       val linked      = Link(unit, errors)
       val transformed = Transform(linked, errors)
-      Verify(transformed, config, errors)
+      val unused      = UnusedVars.of(transformed.main)
+      Verify(transformed, unused, config, errors)
       errors.toList match
-        case Nil          => Right(Render(transformed, config))
+        case Nil =>
+          val kept = if config.deadCodeElimination.getOrElse(true) then UnusedVars.without(transformed.main, unused) else transformed.main
+          Right(Render(transformed.copy(main = kept), config))
         case head :: tail => Left(Nel(head, tail))
     catch
       // The stages follow the nesting of the script, and the stack of the thread sets the limit.

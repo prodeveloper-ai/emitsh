@@ -84,6 +84,20 @@ class VisibilitySuite extends AnyFunSuite:
     refused("""class Mine extends Spread[Str]""", "Cannot extend sealed trait Spread")
     refused("""class Mine extends AndOr[Silent]""", "Cannot extend sealed trait AndOr")
 
+  test("the constructors of conditions, patterns, branches and here-documents are out of reach"):
+    def closed(name: String, call: String) =
+      refused(s"val v = new $call", s"private[emitsh] constructor $name can only be accessed from package emitsh")
+    closed("Cond", "Cond(null)")
+    closed("Pattern", "Pattern(null)")
+    closed("CaseBranch", "CaseBranch(Nil, Nil)")
+    closed("HereDoc", "HereDoc(\"a b\", null)")
+    closed("WhenBranch", "WhenBranch[Bash32, Mktemp](null, null)")
+    refused("""val c = isDir(path("/")).node""", "private[emitsh] value node can only be accessed from package emitsh")
+    refused("""def f(b: Builder[Posix2017, Capability]) = b.amend(null, null)""", "private[emitsh] method amend can only be accessed from package emitsh")
+    refused("""class Mine extends emitsh.types.WordOf[String, Num]""", "Cannot extend sealed trait WordOf")
+    refused("""class Mine extends emitsh.types.Items[String, Num]""", "Cannot extend sealed trait Items")
+    refused("""val m = Map("a" -> 1); val s = Target.Posix2017.script { when(true)(()) }""", "This is a Boolean of Scala")
+
   test("the AST and the statements of a block are out of reach"):
     refused("""val w = new emitsh.ast.Word(Nil)""", "can only be accessed from package emitsh")
     refused("""def f(b: Builder[Posix2017, Capability]) = b.emit(null)""", "private[emitsh] method emit can only be accessed from package emitsh")

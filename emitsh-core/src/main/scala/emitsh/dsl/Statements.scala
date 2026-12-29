@@ -59,3 +59,26 @@ def exit(code: Expr[Num])(using b: Builder[Posix2017, Capability]): Unit = b.emi
 /** What `exit` of a number expands to in the caller's code. */
 def checkedExit(code: Checked[LiteralMacro.ExitCode, Int])(using b: Builder[Posix2017, Capability]): Unit =
   b.emit(Stmt.Exit(Left(code.proven)))
+
+/** `return status`: ends a shell function with this status, 0 to 255. Outside of a function it is refused. */
+inline def returnCode(inline code: Int)(using Builder[Posix2017, Capability]): Unit =
+  checkedReturn(LiteralMacro.checkExitCode(code))
+
+/** Ends a shell function with a status that is known only when the script runs. */
+def returnCode(code: Expr[Num])(using b: Builder[Posix2017, Capability]): Unit = b.emit(Stmt.Return(Right(code.word)))
+
+/** What `returnCode` of a number expands to in the caller's code. */
+def checkedReturn(code: Checked[LiteralMacro.ExitCode, Int])(using b: Builder[Posix2017, Capability]): Unit =
+  b.emit(Stmt.Return(Left(code.proven)))
+
+/** Passes a variable on to the commands that the script starts from here on: `export NAME`. The value is given apart from it, with
+  * `define` or `:=`, because the shell ignores a capture that fails in `export NAME=$(...)`.
+  */
+def exportVar(variable: Var[?] | EnvVar[?])(using b: Builder[Posix2017, Capability]): Unit = b.emit(variable match
+  case own: Var[?]     => Stmt.ExportVar(own.name, Some(own.ownerScopeId))
+  case other: EnvVar[?] => Stmt.ExportVar(other.name, None))
+
+/** Removes a variable from the environment: `unset -v NAME`. A variable of the script always has a value, so it cannot be removed. */
+def unsetEnv(variable: EnvVar[?])(using b: Builder[Posix2017, Capability]): Unit =
+  variable.requireWritable("removed")
+  b.emit(Stmt.UnsetEnv(variable.name))

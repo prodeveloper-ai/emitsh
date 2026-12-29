@@ -3,7 +3,10 @@ package externalcaller
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.*
 import emitsh.Fixtures.tokenValue
-import emitsh.dsl.{checkedArg, checkedDefine, checkedDefineLastStatus, checkedDivision, checkedEnvVar}
+import emitsh.dsl.{
+  checkedArg, checkedBackground, checkedDefine, checkedDefineLastStatus, checkedDefineRead, checkedDivision, checkedEnvVar, checkedForEach,
+  checkedHereDocExpanded, checkedHereDocLiteral, checkedReturn, checkedWhileRead,
+}
 import emitsh.types.NumArg
 import emitsh.macros.{Checked, IdentMacro, LiteralMacro, TypeMacro}
 
@@ -40,6 +43,14 @@ class ForgedTokenSuite extends AnyFunSuite:
     refused(checkedDivision(argCount, "/", Forged.divisor))
     refused(Target.Posix2017.script(checkedDefineLastStatus(Forged.variable)))
     refused(cmd("true").checkedWithEnv(Forged.commandEnv, "x"))
+    refused(Target.Posix2017.script(checkedForEach(Forged.variable, "x")(_ => ())))
+    refused(Target.Posix2017.script(checkedBackground(Forged.variable, trueCmd)))
+    refused(Target.Posix2017.script(checkedDefineRead(Forged.variable, rawMode = false)))
+    refused(Target.Posix2017.script(checkedWhileRead(Forged.variable, rawMode = false)(_ => ())))
+    refused(checkedHereDocLiteral(Forged.delimiter, "x"))
+    refused(checkedHereDocExpanded(Forged.delimiter, argCount))
+    // The compiler of the script checks a status as well.
+    Target.Posix2017.script(checkedReturn(Forged.status))
 
   test("every kind of token is refused in the same way"):
     import Forged.*

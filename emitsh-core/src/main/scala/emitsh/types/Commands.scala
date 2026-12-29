@@ -15,7 +15,7 @@ sealed trait AndOr[+A <: Str] extends NoText:
 /** Has no instance. */
 @implicitNotFound(
   "A pipe joins commands, not lists of commands. Scala binds && tighter than |, unlike the shell, so put the pipe " +
-    "in parentheses: (ls | grep) && pwd. To pipe the output of a whole list, group it."
+    "in parentheses: (ls | grep) && pwd."
 )
 sealed trait PipeOfLists:
   private[emitsh] def absurd: Nothing
@@ -36,9 +36,6 @@ sealed trait Pipeline[+A <: Str] extends AndOr[A]:
 
 private final class Pipe[+A <: Str](private[emitsh] val pipeline: Ast.Pipeline) extends Pipeline[A]
 
-/** A redirection as a value, for a custom file descriptor or a compound statement. */
-final class RedirectSpec private[emitsh] (private[emitsh] val node: Redirect)
-
 /** The redirections, in one place for the three kinds of command below. */
 private object Redirects:
   def out(path: Expr[Path], append: Boolean): Redirect = Redirect.ToFile(Fd.Stdout, path.word, append)
@@ -48,6 +45,11 @@ private object Redirects:
   val errToOut: Redirect                               = Redirect.Dup(Fd.Stderr, Fd.Stdout)
   val closeOut: Redirect                               = Redirect.Close(Fd.Stdout)
   val outToNull: Redirect = Redirect.ToFile(Fd.Stdout, Ast.Word.lit("/dev/null"), append = false)
+
+  /** The command with one more redirection. Every redirection of a command is added here, after its `withEnv`. */
+  def add(command: Ast.Pipeline & Ast.Redirectable, redirect: Redirect): Ast.Pipeline & Ast.Redirectable =
+    CommandEnv.checkRedirect(command, redirect)
+    command.redirected(redirect)
 
 /** One command. Its redirections change the type of its output in the order the shell applies them
   * (FR-8): once standard output goes elsewhere the command is Silent, and once something else goes to
@@ -59,9 +61,9 @@ sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
   private[emitsh] def node: Ast.Pipeline & Ast.Redirectable
   private[emitsh] def pipeline: Ast.Pipeline = node
 
-  private def silenced(redirect: Redirect): SilencedCmd = new SilencedCmd(node.redirected(redirect))
-  private def merged(redirect: Redirect): MergedCmd     = new MergedCmd(node.redirected(redirect))
-  private def same(redirect: Redirect): SingleCmd[A]    = new RedirectableCmd(node.redirected(redirect))
+  private def silenced(redirect: Redirect): SilencedCmd = new SilencedCmd(Redirects.add(node, redirect))
+  private def merged(redirect: Redirect): MergedCmd     = new MergedCmd(Redirects.add(node, redirect))
+  private def same(redirect: Redirect): SingleCmd[A]    = new RedirectableCmd(Redirects.add(node, redirect))
 
   /** `>path` */
   def redirectStdout(path: Expr[Path]): SilencedCmd = silenced(Redirects.out(path, append = false))
@@ -94,13 +96,16 @@ sealed trait SingleCmd[+A <: Str] extends Pipeline[A]:
   /** A custom file descriptor may lead to standard output, so it can carry any text afterwards. */
   def redirectFd(r: RedirectSpec): MergedCmd = merged(r.node)
 
+  /** `<<EOF`: the text as standard input. */
+  def hereDoc(text: HereDoc): SingleCmd[A] = same(text.on(Fd.Stdin))
+
 /** A command whose standard output went elsewhere. `2>&1` now follows it there, so it stays Silent. */
 final class SilencedCmd private[emitsh] (
     private[emitsh] val node: Ast.Pipeline & Ast.Redirectable
 ) extends Pipeline[Silent]:
   private[emitsh] def pipeline: Ast.Pipeline = node
 
-  private def add(redirect: Redirect): SilencedCmd = new SilencedCmd(node.redirected(redirect))
+  private def add(redirect: Redirect): SilencedCmd = new SilencedCmd(Redirects.add(node, redirect))
 
   def redirectStdout(path: Expr[Path]): SilencedCmd = add(Redirects.out(path, append = false))
   def appendStdout(path: Expr[Path]): SilencedCmd   = add(Redirects.out(path, append = true))
@@ -109,7 +114,8 @@ final class SilencedCmd private[emitsh] (
   def stderrToStdout: SilencedCmd                   = add(Redirects.errToOut)
   def redirectStderr(path: Expr[Path]): SilencedCmd = add(Redirects.err(path))
   def stdinFrom(path: Expr[Path]): SilencedCmd      = add(Redirects.in(path))
-  def redirectFd(r: RedirectSpec): MergedCmd        = new MergedCmd(node.redirected(r.node))
+  def redirectFd(r: RedirectSpec): MergedCmd        = new MergedCmd(Redirects.add(node, r.node))
+  def hereDoc(text: HereDoc): SilencedCmd           = add(text.on(Fd.Stdin))
 
 /** A command with something else sent to its standard output. Redirecting standard output afterwards
   * does not take that along, so it never becomes Silent again.
@@ -119,7 +125,7 @@ final class MergedCmd private[emitsh] (
 ) extends Pipeline[Str]:
   private[emitsh] def pipeline: Ast.Pipeline = node
 
-  private def add(redirect: Redirect): MergedCmd = new MergedCmd(node.redirected(redirect))
+  private def add(redirect: Redirect): MergedCmd = new MergedCmd(Redirects.add(node, redirect))
 
   def redirectStdout(path: Expr[Path]): MergedCmd = add(Redirects.out(path, append = false))
   def appendStdout(path: Expr[Path]): MergedCmd   = add(Redirects.out(path, append = true))
@@ -128,6 +134,7 @@ final class MergedCmd private[emitsh] (
   def redirectStderr(path: Expr[Path]): MergedCmd = add(Redirects.err(path))
   def stdinFrom(path: Expr[Path]): MergedCmd      = add(Redirects.in(path))
   def redirectFd(r: RedirectSpec): MergedCmd      = add(r.node)
+  def hereDoc(text: HereDoc): MergedCmd           = add(text.on(Fd.Stdin))
 
 /** Any single command of which no more is known: a redirected one, a call of a function, or `read`. */
 private[emitsh] final class RedirectableCmd[+A <: Str](
@@ -141,7 +148,8 @@ final class Command[+A <: Str] private[emitsh] (
   /** Sets a variable of the environment for this command alone: `NAME=value command`.
     *
     * A value cannot depend on a variable that was set before it on the same command, and a value that holds a
-    * capture must come first: give it to a variable with `define`, and use that.
+    * capture must come first: give it to a variable with `define`, and use that. The same goes for a here-document of the command
+    * that reads the variable, and for a capture in any of its redirections.
     */
   inline def withEnv(inline name: String, value: Arg): Command[A] =
     checkedWithEnv(IdentMacro.checkCommandEnvName(name), value)
@@ -174,20 +182,43 @@ private object CommandEnv:
       )
     if command.env.nonEmpty then
       val earlier = command.env.map(_._1).toSet
-      value.parts.foreach(part(_, name, earlier))
+      Ast.Tree.all(List(value)).foreach:
+        case WordPart.VarRef(read, _)  => variable(read, name, earlier)
+        case ArithExpr.VarRef(read, _) => variable(read, name, earlier)
+        case WordPart.Capture(_, _)    => capture(name, earlier)
+        case _                         => ()
 
-  private def part(p: WordPart, name: String, earlier: Set[String]): Unit = p match
-    case WordPart.VarRef(read, _)                     => variable(read, name, earlier)
-    case WordPart.Capture(_)                          => capture(name, earlier)
-    case WordPart.Arith(expr)                         => arithmetic(expr, name, earlier)
-    case WordPart.Lit(_) | WordPart.SpecialParam(_) => ()
+  /** Bash 3.2 sets the variables of a command before it expands a here-document, and runs the captures in every redirection with
+    * them. The name of a file reads the variables of the script in every shell. `readLine` sets IFS, which it does not pass on to
+    * the programs in a capture.
+    */
+  def checkRedirect(command: Ast.Pipeline & Ast.Redirectable, redirect: Redirect): Unit =
+    val names = command match
+      case cmd: Ast.Pipeline.Cmd                                => cmd.env.map(_._1).toSet
+      case read: Ast.Pipeline.ReadInto if !read.rawMode         => Set("IFS")
+      case _: Ast.Pipeline.ReadInto | _: Ast.Pipeline.CallExternFn => Set.empty
+    if names.nonEmpty then
+      val (place, isHereDoc) = redirect match
+        case Redirect.HereDoc(_, _, _) => ("the here-document", true)
+        case _                         => ("a redirection", false)
+      def reads(name: String): Unit =
+        if isHereDoc && names(name) then
+          refuseRedirect(
+            s"the here-document of this command reads \"$name\", which the command sets for itself: Bash 3.2 puts the new value of " +
+              s"$name into the text, and the other shells the old one."
+          )
+      Ast.Tree.all(List(redirect)).foreach:
+        case WordPart.VarRef(read, _)    => reads(read)
+        case ArithExpr.VarRef(read, _)   => reads(read)
+        case WordPart.Capture(_, _) if command.isInstanceOf[Ast.Pipeline.Cmd] =>
+          refuseRedirect(
+            s"$place of this command holds a capture, and the command sets ${names.toList.sorted.mkString(", ")} for itself: in " +
+              "Bash 3.2 the captured commands would run with that as well."
+          )
+        case _ => ()
 
-  private def arithmetic(expr: ArithExpr, name: String, earlier: Set[String]): Unit = expr match
-    case ArithExpr.VarRef(read, _)                      => variable(read, name, earlier)
-    case ArithExpr.BinOp(left, _, right)                =>
-      arithmetic(left, name, earlier)
-      arithmetic(right, name, earlier)
-    case ArithExpr.Lit(_) | ArithExpr.SpecialParam(_) => ()
+  private def refuseRedirect(why: String): Nothing =
+    throw IllegalArgumentException(s"$why Give the text to a variable with define first, and use that.")
 
   private def variable(read: String, name: String, earlier: Set[String]): Unit =
     if earlier(read) then

@@ -45,3 +45,51 @@ object Assignable extends AnyNumber:
     "parseNum(...) does not say what happens when the text is no number. Write parseNum(...) orElse exit(1) to end the script, " +
       "or parseNum(...) orDefault 0 to go on with another number."
   )
+
+/** Evidence that a Scala value of type `V` can stand as one word where the shell expects an `A`, as in `v.orDefault(word)`. */
+@implicitNotFound(
+  "The word must be of the type of the variable, ${A}, and this value is of type ${V}. Write path(\"/tmp\") for a Path and an Int for a " +
+    "Num. A capture goes to a variable first, val x = define(\"x\", capture(...) orElse exit(1)), because the shell ignores one " +
+    "that fails here."
+)
+sealed trait WordOf[-V, A <: Str]:
+  private[emitsh] def wordOf(value: V): Ast.Word
+
+sealed trait WordOfText:
+  given anyText: WordOf[Arg, Str] with
+    private[emitsh] def wordOf(value: Arg): Ast.Word = emitsh.types.wordOf(value)
+
+sealed trait WordOfNumber extends WordOfText:
+  given anyNumber: WordOf[NumArg, Num] with
+    private[emitsh] def wordOf(value: NumArg): Ast.Word = emitsh.types.wordOf(value)
+
+object WordOf extends WordOfNumber:
+  given expression[A <: Str]: WordOf[Expr[A], A] with
+    private[emitsh] def wordOf(value: Expr[A]): Ast.Word = value.word
+
+/** Evidence that the items of a loop, all of type `V`, make a variable of type `A`. A redirection among them is no item. */
+@implicitNotFound(
+  "A loop goes over words and spreads such as allArgs, and this one has items of type ${V}. A capture goes to a variable first, " +
+    "val x = define(\"x\", capture(...) orElse exit(1)): it is one word, which the shell does not split. For the lines of a command " +
+    "or a file, use whileRead."
+)
+sealed trait Items[-V, A <: Str]:
+  private[emitsh] def itemOf(value: V): Ast.ArgItem | Ast.Redirect
+
+sealed trait ItemsOfText:
+  given anyText: Items[WordArg | RedirectSpec, Str] with
+    private[emitsh] def itemOf(value: WordArg | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
+      case redirect: RedirectSpec                          => redirect.node
+      case word: (Expr[?] | String | Int | Spread[?]) => argItem(word)
+
+sealed trait ItemsOfNumbers extends ItemsOfText:
+  given anyNumber: Items[NumArg | RedirectSpec, Num] with
+    private[emitsh] def itemOf(value: NumArg | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
+      case redirect: RedirectSpec   => redirect.node
+      case number: (Expr[?] | Int) => argItem(number)
+
+object Items extends ItemsOfNumbers:
+  given expression[A <: Str]: Items[Expr[A] | Spread[A] | RedirectSpec, A] with
+    private[emitsh] def itemOf(value: Expr[A] | Spread[A] | RedirectSpec): Ast.ArgItem | Ast.Redirect = value match
+      case redirect: RedirectSpec         => redirect.node
+      case word: (Expr[?] | Spread[?]) => argItem(word)

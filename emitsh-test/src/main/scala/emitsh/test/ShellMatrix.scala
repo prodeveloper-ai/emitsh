@@ -42,9 +42,7 @@ final case class Shell(
   private def exec(command: List[String], cwd: Path, env: Map[String, String], stdin: String): ExecResult =
     container match
       case None => Exec.run(command, cwd, env, stdin)
-      case Some(c) =>
-        val vars = env.toList.sorted.flatMap((name, value) => List("-e", s"$name=$value"))
-        Exec.run(c.engine :: "exec" :: "-i" :: "-w" :: cwd.toString :: vars ::: c.name :: command, cwd, Map.empty, stdin)
+      case Some(c) => ContainerJobs.of(c).run(command, cwd, env, stdin)
 
 /** A running container, and the program that reaches it: podman or docker. */
 final case class Container(engine: String, name: String)

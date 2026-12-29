@@ -49,7 +49,8 @@ class ShellTypesSuite extends AnyFunSuite, CompileChecks:
     refuses("""fileTest(envVar[Str]("HOME"))""")("Required: emitsh.Expr[emitsh.Path]")
     accepts("""unset(envVar[Path]("HOME"))""")
     refuses("unset(fileVar)")("Required: emitsh.EnvVar[?]")
-    refuses("""Target.Posix2017.script { envVar[Path]("HOME") := file }""")("value := is not a member of emitsh.EnvVar[emitsh.Path]")
+    accepts("""Target.Posix2017.script { envVar[Path]("HOME") := file }""")
+    refuses("""Target.Posix2017.script { envVar[Path]("HOME") := text }""")("A variable takes one word of its own type", "emitsh.Expr[emitsh.Str]")
 
   test("SR-4: a variable of the environment and an argument are read with a stated type"):
     refuses("""val v = envVar("HOME")""")("envVar needs the type of the variable", "envVar[Str](\"NAME\") for any text")

@@ -98,8 +98,28 @@ def parseNum(value: Expr[Str] | Capture[Str], trim: Boolean = false): NumCheck =
 
 /** What commands print, as one word without the trailing newlines: `$(...)`. It is the whole value of a variable, as in
   * `define("here", capture(pwd()) orElse exit(1))`, because only there does the shell look at the exit status.
+  *
+  * The status of a pipe is that of its last command, unless `pipefail` is on, as it is by default for Bash. So
+  * `capture(cmd("cat", file) | cmd("sort"))` is refused where a failure of `cat` would go unnoticed. Take what `cat` prints into a
+  * variable, and feed `sort` with `echo(variable) | cmd("sort")`; or write [[Capture.unsafeLastStatus]].
   */
-def capture[A <: Str](commands: AndOr[A]): Capture[A] = new Capture(commands.ast)
+def capture[A <: Str](commands: AndOr[A]): Capture[A] =
+  HereDoc.checkCaptured(commands.ast)
+  new Capture(commands.ast, anyPipe = false)
+
+/** A pattern as the shell knows it: `*` is any text, `?` any character, `[abc]` or `[a-z]` one of these, and `[!abc]` any
+  * other. Every other character stands for itself, a backslash too. What a range such as `[a-z]` holds depends on the locale;
+  * `[[:lower:]]` says it, and so does a list of the characters. dash takes a letter such as é for two characters.
+  */
+def glob(pattern: String): Pattern =
+  val _ = Ast.Word.lit(pattern)
+  val _ = Pattern.pieces(pattern)
+  new Pattern(Ast.CasePattern.Glob(pattern))
+
+/** A pattern that matches this text and nothing else, `*` and `?` included. */
+def lit(text: String): Pattern =
+  val _ = Ast.Word.lit(text)
+  new Pattern(Ast.CasePattern.Literal(text))
 
 // Integer arithmetic, written `$((...))`. Division drops the fraction, and a leading zero means octal, as
 // everywhere in the shell. A divisor is a number written here, or a NonZero.
@@ -133,5 +153,6 @@ private def operand(value: NumArg): ArithExpr =
     case List(WordPart.VarRef(name, Some(owner))) => ArithExpr.VarRef(name, owner)
     case List(WordPart.SpecialParam(symbol))      => ArithExpr.SpecialParam(symbol)
     case List(WordPart.Arith(expr))               => expr
+    case List(part: WordPart.ParamExpand)         => ArithExpr.Expand(part)
     // Text from outside, captures, and words of several parts are no numbers.
     case parts => throw IllegalStateException(s"this is no number: $parts")

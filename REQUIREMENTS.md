@@ -89,7 +89,7 @@ All requirements below **must fail before execution - at host compile time
 | **SR-4** | **Explicit External Environment Reads** | Reading an external environment variable requires an explicit typed declaration (`envVar[A]("HOME")`), making external runtime inputs visible and auditable. `envVar[A]` rejects `Num` at compile time, because external text must be validated with `parseNum` before it enters numeric contexts (`SR-10`), and rejects `Silent`, which only a command can be. |
 | **SR-5** | **Compile-Time Identifier & Reserved-Word Validation** | Variable, shell-function, and `Namespace` names must be compile-time string literals matching `[A-Za-z_][A-Za-z0-9_]*`. Variable names reject read-only shell variables of the declared target (e.g., `PPID`, `UID`, `EUID`, `BASH_VERSINFO` on Bash), and shell-function names reject target reserved words and POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`). |
 | **SR-6** | **Type-Preserving `Silent` Chaining** | Chaining `AndOr[Silent] && AndOr[B]` preserves stdout type `AndOr[B]`. Chaining a non-`Silent` left operand with `&&` or `||` widens stdout type to `AndOr[Str]`. |
-| **SR-7** | **Fallible Operation Restriction** | Command substitution returns a specialized `Capture[A]`, and integer parsing (`FR-3`) returns a `NumCheck`; neither is a subtype of `Expr[A]`. A `Capture[A]` compiles only as the whole right-hand side of `define` or `:=`, or as the whole source of `parseNum`, where the shell checks its exit status; a word, an argument, or another capture takes it only through the explicit opt-out `Capture[A].unsafeInline: Expr[A]`. Fallback attachment (`orElse`, plus `orDefault` on `NumCheck`) is valid only on these two and fails to compile on non-fallible expressions (`Lit`, `Var`, `Concat`). A `NumCheck` compiles only with its fallback attached, as the whole right-hand side of `define` or `:=`. |
+| **SR-7** | **Fallible Operation Restriction** | Command substitution returns a specialized `Capture[A]`, and integer parsing (`FR-3`) returns a `NumCheck`; neither is a subtype of `Expr[A]`. A `Capture[A]` compiles only as the whole right-hand side of `define` or `:=`, or as the whole source of `parseNum`, where the shell checks its exit status; a word, an argument, or another capture takes it only through the explicit opt-out `Capture[A].unsafeInline: Expr[A]`. A pipeline in a `Capture[A]` is refused where the shell reports only its last command and an earlier one can fail (`CR-3` item 9), except through the explicit opt-out `Capture[A].unsafeLastStatus: Capture[A]`. Fallback attachment (`orElse`, plus `orDefault` on `NumCheck`) is valid only on these two and fails to compile on non-fallible expressions (`Lit`, `Var`, `Concat`). A `NumCheck` compiles only with its fallback attached, as the whole right-hand side of `define` or `:=`. |
 | **SR-8** | **Typed Condition Operators** | File tests (`isDir`, `isFile`, `exists`, etc.) require `Expr[Path]`. Numeric comparisons require `Expr[Num]` and emit `-eq`/`-ne`/`-lt`/`-le`/`-gt`/`-ge`. String comparisons emit `=`/`!=`/`-z`/`-n`. |
 | **SR-9** | **Compile-Time Literal Guardrails** | Compile-time literal checks reject exit/return codes outside `0..255`, literal `0` divisors in `/` and `%`, and literal heredoc bodies containing their closing delimiter on a standalone line; non-literal host integer exit/return codes (against `0..255`) and divisors (against `0`) are checked at script generation time. |
 | **SR-10** | **Safe Quoting & Injection Defense by Construction** | Standard authoring never requires hand-written shell quotes or escapes. All literals, variables, paths, arrays, captures, arithmetic expressions, and array subscripts are structurally protected against word splitting, globbing, and command injection: untrusted external text cannot be claimed as `Num` and must pass runtime `parseNum` validation before it reaches `$((...))` or a Bash array subscript, and option terminators (`--`) are used by default in built-in file/navigation primitives. |
@@ -115,10 +115,10 @@ All Tier 0 constructs must also be valid in Tier 1 and Tier 2.
   `Expr[Num]`, because every command overwrites it), safe access to last
   background PID (`$!` returned by background launch in `FR-14`), and
   word-preserving multi-word forwarding of all positional arguments (`SR-11`),
-  rendered `set -u`-safely (e.g., `${1+"$@"}`) as a defensive POSIX idiom so
-  zero-argument forwarding succeeds across legacy `/bin/sh` implementations and
-  `bash 3.2.57` (unlike `FR-18` empty arrays, bare `"$@"` already succeeds under
-  `set -u` on GNU `bash 3.2.57`).
+  rendered as plain `"$@"`, which succeeds without arguments under `set -u` in
+  every pinned shell (unlike `FR-18` empty arrays on GNU `bash 3.2.57`). The
+  older idiom `${1+"$@"}` is not used, because `bash 3.2.57` joins all arguments
+  into one there when `IFS` is empty.
 - **FR-3 (POSIX Arithmetic & Integer Parsing):** Integer arithmetic (`+`, `-`,
   `*`, `/`, `%`) over trusted `Expr[Num]` rendered inside `$((...))` with
   grouping preserving host precedence. `/` and `%` require a divisor that is a
@@ -351,6 +351,9 @@ all Bash `4.0+` constructs at compile time (`PR-3`).
      any read of the target variable while it holds the unvalidated text; and
      `Library` exports of any `ShFn` with a `Num` parameter (defense in depth
      behind `AR-2` / `SR-10`).
+  9. A pipeline in a command substitution without `pipefail`, if a command
+     before its last one can fail: its failure would reach neither the exit
+     status nor the fallback (`SR-7`).
 - **CR-4 (Configurable Static Audits & Explicit Suppressions):** Safety and
   resource-leak audits (such as direct `mktemp` usage without an `EXIT` trap)
   fail compilation by default and can be explicitly disabled or suppressed per

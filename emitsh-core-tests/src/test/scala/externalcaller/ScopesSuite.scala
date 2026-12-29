@@ -81,7 +81,7 @@ class ScopesSuite extends AnyFunSuite:
     refused(parse(n => { sh(echo(n)); n := 0; exit(n) }), UncheckedNumRead)()
     refused(parse(n => { n := n + 1; exit(n) }), UncheckedNumRead)()
     // Bash skips an assignment that divides by zero, and a nested block may not run.
-    refused(parse(n => { n := 5 / unsafeNonZero(argCount); exit(n) }), UncheckedNumRead)()
+    refused(parse(n => { n := 5 / unsafeNonZero(argCount); exit(n) }), NonTerminatingFallback, UncheckedNumRead)()
     refused(parse(n => { define("a", capture(pwd()) orElse (n := 0)); exit(n) }), UncheckedNumRead)()
 
   test("ES007: a variable is used in the block that defines it, or in one inside it"):

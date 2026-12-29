@@ -4,6 +4,7 @@ import scala.annotation.implicitNotFound
 import scala.collection.mutable.ListBuffer
 import emitsh.ast as Ast
 import emitsh.target.{CapSpec, Capability, ShellTarget, TargetId}
+import emitsh.types.Cond
 
 /** The block being written. An operation asks for the Builder it needs, such as
   * `(using Builder[Posix2017, Mktemp])`, and gets it only where the target and the capabilities allow.
@@ -36,12 +37,35 @@ final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
   private enum State:
     case Writing, InsideAnother, Complete
 
+    /** The condition of this statement is being built. */
+    case Asking(statement: String)
+
   private var state   = State.Writing
   private val written = ListBuffer.empty[Ast.Stmt]
 
   private[emitsh] def emit(stmt: Ast.Stmt): Unit =
     requireWriting()
     written += stmt
+
+  /** Puts `next` in the place of `previous`, which must be the last statement of this block: an `elif` belongs to the `if`
+    * before it.
+    */
+  private[emitsh] def amend(previous: Ast.Stmt, next: Ast.Stmt): Unit =
+    requireWriting()
+    if !written.lastOption.exists(_ eq previous) then
+      throw IllegalStateException(
+        "an elif or otherwise must follow its when directly, and here the script has another statement between the two."
+      )
+    written(written.size - 1) = next
+
+  /** The condition of `statement`. The shell has no place for a statement in it: one that is written there would stand before
+    * `statement` and run once, also where a loop asks again and again.
+    */
+  private[emitsh] def ask(statement: String, cond: => Cond): Cond =
+    requireWriting()
+    state = State.Asking(statement)
+    try cond
+    finally state = State.Writing
 
   /** What `body` writes, in a block of its own inside this one. Every method that opens a block does it here. */
   private[emitsh] def block(body: Builder[T, C] ?=> Unit): List[Ast.Stmt] =
@@ -62,6 +86,12 @@ final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
       throw IllegalStateException(
         "this statement is written inside another block than the one its Builder belongs to, and would run outside of " +
           s"it. A helper that is defined inside a script holds the Builder of the script. $remedy"
+      )
+    case State.Asking(statement) =>
+      throw IllegalStateException(
+        s"the condition of $statement writes a statement into the script, such as a define, and a condition holds none: it would run " +
+          "once, before the condition is asked for the first time. Write the statement before, and use its variable in the condition. " +
+          "For a loop, give the variable its next value inside the body, with :=."
       )
     case State.Complete =>
       throw IllegalStateException(

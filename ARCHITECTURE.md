@@ -197,10 +197,10 @@ Because `Builder[+T, +C]` is covariant:
 >
 > ```scala
 > final class WhenBranch[T <: ShellTarget, C <: Capability] private[emitsh] (...):
->   def elif(cond: Cond)(body: Builder[T, C] ?=> Unit): WhenBranch[T, C]
+>   def elif(cond: => Cond)(body: Builder[T, C] ?=> Unit): WhenBranch[T, C]
 >   def otherwise(body: Builder[T, C] ?=> Unit): Unit
 >
-> def when[T <: ShellTarget, C <: Capability](cond: Cond)(using
+> def when[T <: ShellTarget, C <: Capability](cond: => Cond, redirects: RedirectSpec*)(using
 >     b: Builder[T, C]
 > )(body: Builder[T, C] ?=> Unit): WhenBranch[T, C]
 > ```
@@ -249,12 +249,14 @@ sealed trait Expr[+A <: Str]
 
 // Fallible capture - NOT a subtype of Expr[A] (SR-7)
 final class Capture[+A <: Str] private[emitsh] (
-    private[emitsh] val commands: Ast.AndOr
+    private[emitsh] val commands: Ast.AndOr,
+    anyPipe: Boolean,
 ):
   infix def orElse[T <: ShellTarget, C <: Capability](using
       Builder[T, C]
   )(fallback: Builder[T, C] ?=> Unit): WithFallback[A] = ... // Supports infix `capture(...) orElse exit(1)`
   def unsafeInline: Expr[A] = ... // Opt-out: inside a word or argument the shell may ignore the exit status
+  def unsafeLastStatus: Capture[A] = ... // Opt-out: of a pipe only the last command counts (ES023)
 
 // Result of Capture.orElse: define and := emit `name=$(...) || fallback` (SR-7)
 final class WithFallback[+A <: Str] private[emitsh] (
@@ -316,7 +318,7 @@ final class ArrayVar[A <: Str] private[emitsh] (
 // Multi-word expansion ("$@", "${arr[@]}") - NOT a subtype of Expr[A]! (SR-11)
 sealed trait Spread[+A <: Str]
 
-// Word-preserving forwarding of all positional arguments: ${1+"$@"} (FR-2, SR-11)
+// Word-preserving forwarding of all positional arguments: "$@" (FR-2, SR-11)
 val allArgs: Spread[Str] = ...
 ```
 
@@ -439,6 +441,12 @@ express:
   `busybox`, and `bash 5.2` read the new value, `bash 3.2.57` the old one;
 - a `withEnv` value with a capture after an earlier name, because the captured
   programs would run with that name set, in every shell;
+- a here-document that reads a name which `withEnv` sets on the same command, or
+  `IFS` on `readLine`: `bash 3.2.57` expands it with the new value, and the other
+  shells with the old one. A file name reads the old value in every shell;
+- a capture in any redirection of a command with a `withEnv`, because
+  `bash 3.2.57` runs the captured programs with that name set. `withEnv` exists on
+  `Command` alone, so it always comes before the redirections;
 - `withEnv` on `builtin`, for which `bash --posix` keeps the value.
 
 `&&` and `||` preserve `Silent` via two focused extensions (`SR-6`):
@@ -492,7 +500,7 @@ enum WordPart:
   case ArrayElem(name: String, ownerScopeId: ScopeId, idx: Word) // Bash 3.2+ ${arr[i]}
   case ArrayLen(name: String, ownerScopeId: ScopeId)             // Bash 3.2+ ${#arr[@]}
   case BashSource0                                               // Bash 3.2+ ${BASH_SOURCE[0]}
-  case Capture(andOr: AndOr)                                  // $(...)
+  case Capture(andOr: AndOr, anyPipe: Boolean)                // $(...); anyPipe: the author accepts ES023
   case Arith(expr: ArithExpr)                                 // $((...))
   case RawExpr(snippet: String)                               // IR-3 opt-out
 
@@ -500,7 +508,7 @@ final case class Word(parts: List[WordPart])                  // Word.lit throws
 
 enum ArgItem:
   case Single(word: Word)
-  case AllPositional                                          // ${1+"$@"} (FR-2)
+  case AllPositional                                          // "$@" (FR-2)
   case AllArray(name: String, ownerScopeId: ScopeId)          // ${arr[@]+"${arr[@]}"} (FR-18)
 
 enum Fd:
@@ -583,7 +591,7 @@ enum Stmt:
   case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
   case Subshell(body: List[Stmt], redirects: List[Redirect])
   case Group(body: List[Stmt], redirects: List[Redirect])
-  case Background(andOr: AndOr, pidVar: Option[(String, ScopeId)], isLocalDecl: Boolean = false) // FR-14 & FR-2 safe $!
+  case Background(andOr: AndOr, pidVar: String, scopeId: ScopeId, isLocalDecl: Boolean = false) // FR-14 & FR-2 safe $!
   case Wait(pids: List[Word])
   case Shift(count: Option[Word])
   case SetPositional(args: List[ArgItem])                     // set -- ... (FR-13)
@@ -794,13 +802,22 @@ type would report the overloads in place of the reason.
   `whileRead("line", redirects*) { line => ... }` / `whileReadRaw` /
   `whileReadNul` lower to a pre-initialized `Stmt.Assign(..., Lit(""))` before
   the read or `Stmt.While` loop, so Bash 3.2+ functions emit `local line` once
-  before the loop (`SR-3`, `FR-22`). `whileRead*` emits `while IFS= read ...; do`
-  without hidden trailing-record guards; authors handling unterminated final
-  records write `loopWhile(succeeds(readLine(v)) || !isEmpty(v))` explicitly.
+  before the loop (`SR-3`, `FR-22`). `read` fails at a last line without a newline
+  although it has read it, so `whileRead` and `whileReadRaw` emit
+  `while IFS= read -r line || [ -n "$line" ]; do`, and `defineRead*` emits
+  `IFS= read -r line || [ -n "$line" ]`, which fails only where there is no line.
+  At the end of the input every shell empties the variable, so the loop ends
+  whatever the body gave it. `readLine` is the bare `read`: its author sees the
+  status, and the variable holds the line. When the input cannot be read at all,
+  Bash prints an error and keeps the old text, so a loop whose body closes its own
+  input does not end there.
 
 - `Capture[A].unsafeInline: Expr[A]` opts out of `SR-7` to embed `$(...)` inside
   a word, argument, or nested capture; the output stays quoted and
-  target-checked, but its exit status may be ignored by the shell.
+  target-checked, but its exit status may be ignored by the shell. That covers a
+  pipe in it, so it needs no `unsafeLastStatus`.
+- `Capture[A].unsafeLastStatus: Capture[A]` opts out of `HiddenPipeFailure`
+  (Section 7.3): of a pipe in the capture only the last command counts.
 - `unsafeNonZero(n: Expr[Num]): Expr[NonZero]` opts out of the divisor rule of
   `FR-3` after a check by the author. It writes nothing into the script.
 
@@ -822,12 +839,23 @@ type would report the overloads in place of the reason.
   `Expr[Str]`, so an empty text or leading zeros cannot pass for a `Num`;
   `length` returning `Expr[Num]`; the name `orElse` stays exclusive to
   `Capture[A]` and `NumCheck` per `SR-7`) plus type-safe `assignDefault` on
-  invariant `Var[A]` and `EnvVar[A]`.
+  invariant `Var[A]` and `EnvVar[A]`. The word of a method that keeps `A` needs
+  `WordOf[V, A]` evidence, which has no given for a `Capture`: the shell ignores
+  one that fails there. A pattern is a `Pattern`, made by `glob` or `lit`.
+  `glob` refuses, when the script is built, what the shells read differently:
+  `[^...]`, a `[` without its `]`, and collating symbols or unknown classes.
 - **Exit status (`FR-2`):** `defineLastStatus("name"): Var[Num]` and
   `saveLastStatus(v: Var[Num])` are statements, because every command overwrites
   `$?` and an `Expr` is evaluated where it is used. `lastStatus` exists only to
   abort with that advice. In the fallback of `parseNum`, `$?` is `0`: the
   assignments before the check have replaced the status of a failed capture.
+- **Conditions (`FR-10`, `SR-8`):** `isDir`, `isFile`, `exists`, `isReadable`,
+  `isWritable`, `isExecutable`, `isNonEmptyFile`, `isSymlink`, `isEmpty`,
+  `nonEmpty`, `===` and `!==` (`-eq` and `-ne` when both sides are numbers),
+  `<`, `<=`, `>`, `>=` on numbers, and `succeeds(andOr)`, joined by `&&`, `||`, `!`.
+  Conversions that never compile explain a `Boolean` and an `AndOr` in the place
+  of a `Cond`. Scala reads `!==` as an assignment operator, after `&&` and `||`,
+  so beside them it needs parentheses; without them the types never fit.
 - **Control flow, compound redirects & env (`FR-8`, `FR-10`–`FR-16`, `FR-20`):**
   `when(...).elif(...).otherwise(...)`, `loopWhile`, `loopUntil`, `forEach`,
   `matchOn(x)(caseOf(glob("-*"), lit("*")) { ... })` (raw tuples are forbidden
@@ -836,10 +864,26 @@ type would report the overloads in place of the reason.
   and `execRedirects` accept `RedirectSpec` values (files, heredocs, custom FDs
   `0..9`, and `Bash32`-gated `hereString`, `procSubIn`, `procSubOut` for
   `done < <(...)` loops); `breakLoop`, `continueLoop`; `shift`, `setArgs`;
-  `background(andOr)` returning a typed `Var[Num]` PID handle (`FR-2`),
+  `background("job", andOr)` returning a typed `Var[Num]` PID handle (`FR-2`),
   `waitFor`; `onTrap(Signal.*)` / `resetTrap` for `Signal` (`EXIT`, `INT`, `TERM`,
   `HUP`, `QUIT`); `EnvVar.:=`, `exportVar` (on `EnvVar[A]` and script-level
-  `Var[A]`), `unsetEnv(e: EnvVar[A])`, `exit`, `returnCode`.
+  `Var[A]`), `unsetEnv(e: EnvVar[A])`, `exit`, `returnCode`. The redirections of
+  a compound statement stand in its first parameter list, and those of `forEach`
+  among the items: `Items[V, A]` evidence gives the variable the type that all
+  items share. `elif` and `otherwise` replace the last statement of the block,
+  and throw if another one was written after the `when`. A condition is a by-name
+  parameter, so that `Builder.ask` can throw for a statement written in it, as in
+  `loopWhile(define(...) !== "ready")`: it would run once, before the loop. A loop
+  throws if it goes on while a `readLine` with an input of its own gets a line,
+  because the shell opens that input again at every turn; `loopUntil` may wait
+  for a file that way. `Redirect` holds the
+  constructors of `RedirectSpec`.
+- **Here-documents (`FR-9`):** the constructors refuse what `bash 3.2.57` reads
+  differently from the other shells, and advise a variable, whose value no shell
+  looks into: `U+0001` in the text of an expanded one, a double quote in a default
+  or message inside it, and in a capture any quote, parenthesis, backtick, or
+  backslash in the text, because that shell searches for the end of `$(...)`
+  without knowing here-documents.
 
 ---
 
@@ -918,6 +962,7 @@ enum ErrorCode(val id: String):
   case NonTerminatingFallback  extends ErrorCode("ES020")
   case ExportedNumParam        extends ErrorCode("ES021")
   case UncheckedNumRead        extends ErrorCode("ES022")
+  case HiddenPipeFailure       extends ErrorCode("ES023")
 
 enum AuditRule(val code: ErrorCode):
   case TempDirWithoutCleanup extends AuditRule(ErrorCode.TempDirWithoutCleanup)
@@ -988,8 +1033,7 @@ CompilationUnit[T, C] + CompileConfig
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
      so hygiene never exports a mangled `_fn_VAR` name.
    - Every `FnDef` with `targetId == Bash32` retains clean local names and sets
-     `isLocalDecl = true` on `Assign`, `ArrayDecl`, `ForIn`, and `Background`
-     (when `pidVar` is `Some`); Stage 4 emits `local v` (or `local -a arr`) on
+     `isLocalDecl = true` on `Assign`, `ArrayDecl`, `ForIn`, and `Background`; Stage 4 emits `local v` (or `local -a arr`) on
      its own line before each statement (never `local v=$(cmd)`, guaranteeing
      `FR-22` / SC2155 safety). `SaveLastStatus` with `isDecl = true` also gets
      `isLocalDecl = true`, and renders as `local v=$?` on one line, because a
@@ -1062,8 +1106,8 @@ Stage 3 walks the full linked & transformed AST and checks:
 1. **Duplicate `ShFn` names** (recorded by Stage 1, `CR-3.1`).
 2. **Dynamic heredoc delimiter collisions** across all literal and expanded
    heredocs (`CR-3.2`).
-3. **Unreachable statements** after unconditional `Exit` or `Return` in the
-   same statement list (`CR-3.3`).
+3. **Unreachable statements** after unconditional `Exit`, `Return`, `Break`, or
+   `Continue` in the same statement list, once for each list (`CR-3.3`).
 4. **Misplaced control flow & FD bounds:** `Return` outside any `FnDef`;
    `Break`/`Continue` outside any `While`/`Until`/`ForIn` or with `levels`
    outside `1..loopDepth` (`CR-3.4`). `Subshell` and `Trap` boundaries reset
@@ -1080,8 +1124,9 @@ Stage 3 walks the full linked & transformed AST and checks:
    `X`, in whatever block: it would give the script's value. Until then it reads
    the environment, so `define("PATH", str"/opt/bin:${envVar[Str]("PATH")}")` is
    accepted. A loop repeats its body, so there a declaration counts as before
-   every read in the loop. `EnvVar.:=` is a write to the same shell variable and is
-   refused for a declared name in either order. Also rejects `ExportVar` on a `Posix2017`
+   every read in the loop. `EnvVar.:=`, `assignDefault`, `exportVar`, and `unsetEnv`
+   on an `EnvVar` change the same shell variable, and are refused for a declared
+   name in either order. Also rejects `ExportVar` on a `Posix2017`
    function-local `ScopeId` (`HygieneCollision`), and verifies no top-level or
    foreign variable or function matches any synthesized `_${fnName}_${local}`
    or internal `_emitsh_*` symbol (`CR-3.6`).
@@ -1111,22 +1156,34 @@ Stage 3 walks the full linked & transformed AST and checks:
       appears without an `EXIT` trap or `RegisterTempCleanup`; suppressible via
       `AuditRule.TempDirWithoutCleanup` in `CompileConfig`).
     - `UnusedPureVar` (checked pre-DCE; configurable error/off via
-      `failOnUnusedPureVars` in `CompileConfig`).
+      `failOnUnusedPureVars` in `CompileConfig`). It names what DCE leaves out
+      (`compiler/UnusedVars.scala`): an `Assign` whose variable nothing reads,
+      changes, or exports, except in another such `Assign`. One stays if its value
+      does more than give a value (a capture, an assignment by default, a division,
+      or a parameter that `set -u` may stop at); if it is the last of its list or
+      stands before a `SaveLastStatus`, a bare `exit` or `return`, or a group,
+      subshell, match, or `for` that starts with one, because it sets `$?`; if its name has no
+      small letter or ends in `_proxy`, because programs know such names; or if its
+      name occurs in a text of the script. With `eval`, `.`, `source`, `trap`, or
+      `set` in the script, all stay.
 11. **Subshell state-loss guards (`FR-28`, `FR-30`):** rejects `Pipeline.ReadInto`
-    anywhere inside `Pipeline.Pipe` (`ReadInPipeline`, because pipeline stages
-    run in subshells and discard the assignment in the current shell; redirect
+    anywhere inside `Pipeline.Pipe`, `Capture`, or `Background` (`ReadInPipeline`,
+    because these run in subshells and discard the assignment in the current
+    shell; redirect
     `whileRead*` with `< file` or `< <(...)` instead), and rejects
     `RegisterTempCleanup` reachable inside any subshell boundary
-    (`SubshellTempDir`, Section 7.2).
+    (`SubshellTempDir`, Section 7.2). A `Wait` in a `Subshell` for a `Background`
+    outside of it is refused as well (`InvalidControlFlow`): only the shell that
+    started a job can wait for it.
 12. **Integer-parsing soundness & library boundaries (`SR-10`, `AR-2`):** while a
     `ParseNumRhs` checks a text, the target variable already holds it.
     - `NumFallback.Abort(body)` must terminate, or the text would be used as a
       number (`NonTerminatingFallback`): it ends with `Exit`, `Return`, `Break`,
       or `Continue`, or with an `If`/`Match` that has a complete fallback and
-      whose every arm terminates. An `Exit` or `Return` whose status divides by
-      a run-time number does not count, because plain Bash skips it when the
-      divisor is zero; neither may the value of `NumFallback.Default` divide by
-      one, for the same reason.
+      whose every arm terminates, and that has no redirection, which could
+      fail and skip the arms. Nothing in either kind of fallback may divide by a
+      run-time number: when it is zero, plain Bash leaves every compound statement
+      around the division, the check included, and goes on after it.
     - On `Stmt.Reassign`, a `Break` or `Continue` must not leave a loop that is
       nested inside the scope of the variable's `ownerScopeId`: the variable
       outlives that loop, and would keep the text (`NonTerminatingFallback`).
@@ -1134,13 +1191,22 @@ Stage 3 walks the full linked & transformed AST and checks:
     - Nothing in `onInvalid` may read the target variable (`UncheckedNumRead`),
       as in `n := parseNum(x) orDefault n`: Bash would run the commands in the
       text, or the variable would keep it. The name decides, so `envVar` of that
-      name counts as well. After another assignment in the same block, which must
-      not divide by a run-time number, the variable can be read again, as in
+      name counts as well. After another assignment in the same block the variable can be read again, as in
       `orElse { n := 0; exit(n) }`. A `Stmt.Trap` action that reads a
       variable which a `Reassign` parses into is refused by the same code,
       because the trap can run between the assignment and the check.
     - In `Library` mode, rejects any exported `FnDef` with `hasNumParam == true`
       (`ExportedNumParam`).
+13. **Failures that a pipe hides (`SR-7`):** where the script has no `pipefail`, a
+    pipe has the status of its last command, so in `d=$(cat f | tr a b) || exit 9`
+    the fallback never runs when `cat` fails. Rejects every `Pipe` in the list of a
+    `WordPart.Capture` if a command before its last one can fail
+    (`HiddenPipeFailure`), unless the capture has `anyPipe`. What cannot fail is
+    `true`, and a `printf` whose format takes every value for a text, without a
+    redirection and without a value at which the shell can stop: a parameter that
+    may not be set, `${name:?...}`, or a division. So
+    `capture(echo(text) | cmd("tr", "a", "b"))` compiles for a variable, and for
+    `$1` it needs a `define` first.
 
 Checks 6, 8, 9, and 12 share one walk (`compiler/Statements.scala`) that follows the
 statements in the order in which the shell reaches them. Its `State` holds the
@@ -1200,7 +1266,9 @@ Key Stage 4 rendering invariants (`CR-6`):
   builtin, `source`, or `local` renders `NAME=value command eval ...`, because
   `dash`, `busybox`, or `bash --posix` would keep the value for the rest of the
   script. `command` takes that effect away in all pinned shells.
-- **Zero-Arg `set -u` Safety:** `AllPositional` renders `${1+"$@"}` (`FR-2`);
+- **Zero-Arg `set -u` Safety:** `AllPositional` renders `"$@"` (`FR-2`), which every
+  pinned shell takes without arguments, and which keeps them apart whatever `IFS`
+  is: `bash 3.2.57` joins those of `${1+"$@"}` into one when `IFS` is empty;
   `AllArray(a)` renders `${a[@]+"${a[@]}"}` (`FR-18`).
 - **Bash `[[ ... ]]` Quoting & Grouping (`FR-19`):** Glob RHS keeps globs
   active (including POSIX `[[:...:]]` classes) while quoting other
@@ -1211,6 +1279,19 @@ Key Stage 4 rendering invariants (`CR-6`):
   renders as a single `[[ ... ]]` with explicit `( ... )` grouping for nested
   `&&`/`||` and `!` for `Not` to preserve precedence; any `Cond` containing
   `Succeeds` renders with external `&&`/`||`/`{ ...; }`.
+- **Words of Parameter Expansions (`FR-4`):** A word that needs quotes gets
+  double quotes of its own, `"${v:-"it's"}"`, because `bash` does not agree with
+  the other shells on `}`, `'`, and `"` without them. A `{` stands outside of
+  these, `"${v:-""{"a,b}"}"`: Bash looks for `{a,b}` before it looks at `${`, and
+  takes the inner quotes for the end of the outer ones. A pattern is quoted with
+  single quotes, which work inside double quotes there; one that starts with `%`
+  always is. `##` and `%%` render as `#` and `%` for a pattern without `*`, which
+  matches one length only, because `busybox` with `##` takes a part of the next
+  character too when that has several bytes.
+- **Compound Statements (`FR-14`, `SR-7`):** With `errexit`, `(exit "$?") || exit`
+  follows a `Subshell`, because `bash 3.2.57` goes on after one that fails;
+  `|| exit` after the parenthesis would turn `set -e` off inside. `Wait` renders
+  one `wait` for each job, because `wait` with several gives only the last status.
 - **Precedence Grouping:** Right-hand compound `AndOr` operands and nested
   `Cond` combinations (`And`/`Or`/`Not`) automatically wrap in `{ ...; }` to
   preserve Scala grouping and forbid `! ! cmd` (`FR-7`, `FR-10`).
@@ -1218,7 +1299,8 @@ Key Stage 4 rendering invariants (`CR-6`):
   Nested `ArithExpr.BinOp` nodes are parenthesized inside `$((...))` to
   preserve host Scala precedence. Every `ArithExpr.VarRef` is a local `Var[Num]`
   and renders as a bare name (`$((n + 1))`, ShellCheck SC2004). `CasePattern.Glob` keeps `*`, `?`, and
-  `[...]` active and single-quotes every other run (empty renders `''`);
+  `[...]` active and single-quotes every other run (empty renders `''`). In a set,
+  `! * - ? [ ] ^` get no quotes, with which `busybox` matches a backslash too;
   `CasePattern.Literal` single-quotes the entire value. `Stmt.Trap` actions
   render as one single-quoted string (`'` escaped as `'\''`) preserving
   newlines.
@@ -1363,7 +1445,7 @@ CI runs three pinned container/runner legs plus supplementary `shellcheck`:
   `RegisterTempCleanup` and raw traps in Library Mode (refused, `CR-5`/`AR-8`),
   exporting `POSIX.1-2017` function locals (refused, `HygieneCollision`), and
   unchecked static guarantees (`AR-2`/`AR-6`/`IR-2` declared stdout types,
-  `unsafeInline`, `unsafeNonZero`, integer overflow, delayed evaluation of
+  `unsafeInline`, `unsafeLastStatus`, `unsafeNonZero`, integer overflow, delayed evaluation of
   `Expr`, out-of-bounds `ArrayVar[Num]` reads under `set +u`, raw
   `cmd(...)` bypassing capability gates, dynamic `Expr[Path]` programs skipped
   by `emitCommandGuard`, sourced files, `unsafeRawSh`/`unsafeRawExpr`, `set -e`

@@ -83,7 +83,7 @@ starts:
 | **M3** | Tier 0 Control Flow, Redirections, Heredocs, `read` & Script Stage 3 | `SR-8`, `SR-9`, `FR-2`, `FR-4`, `FR-8`-`FR-14`, `FR-30` | Script-level Stage 3 (`ES002`-`ES004`, `ES013`, `ES017`-`ES018`, loop cases of `ES007` and `ES014`) |
 | **M4** | `ShFn`, `Namespace`, Hoisting, POSIX Hygiene, Library Mode & Bench 4 (POSIX) | `FR-16`, `AR-2`, `AR-5`, `CR-1`, `VR-3` | `ES001`/`ES005`/`ES006` + `ShRunner.runFn` + **Benchmark 4 (POSIX half)** |
 | **M5** | `FR-15` Traps, `FR-28` `mktempDir`, `AR-8` Cleanup, Guards & Bench 2 | `PR-5`, `FR-15`, `FR-29`, `AR-3`, `CR-4` | `ES009`/`ES012`/`ES015`/`ES016` + **Benchmark 2 (Flag Parser & Config Gen)** |
-| **M6** | Tier 1 (`Bash 3.2+`) Backend, Bench 3 & Bench 4 Completion | `PR-2`-`PR-4`, `PR-6`, `SR-3`, `SR-11`, `FR-17`-`FR-22`, `FR-28`, `AR-4`, `AR-8`, `CR-2`-`CR-3`, `CR-5`-`CR-6` | All `ES001`-`ES022` + **Benchmark 3** + **Benchmark 4 (complete)** |
+| **M6** | Tier 1 (`Bash 3.2+`) Backend, Bench 3 & Bench 4 Completion | `PR-2`-`PR-4`, `PR-6`, `SR-3`, `SR-11`, `FR-17`-`FR-22`, `FR-28`, `AR-4`, `AR-8`, `CR-2`-`CR-3`, `CR-5`-`CR-6` | All `ES001`-`ES023` + **Benchmark 3** + **Benchmark 4 (complete)** |
 | **M7** | Legacy Interop, Raw Opt-Outs, `DiffRunner`, Adversarial Corpus & Bench 5 | `SR-10`, `IR-1`-`IR-4`, `VR-1`-`VR-2`, `VR-4`-`VR-6` | **Benchmark 5 (Brownfield Interop)** + `VR-6` corpus across `VR-4` |
 | **M8** | Docs, `shfmt` Eject Gate, Release Readiness & v1 Audit | `NFR-1`-`NFR-6` | Complete docs, `shfmt` parity gate, compile-budget & human sign-off |
 
@@ -195,14 +195,14 @@ single-file `scala-cli` ergonomics.
      `orElse`, `run`, `cmd`, `withEnv`, `cd` (`CDPATH= cd --`), `pwd`
      (`pwd -P`), `dirname` (`--`), `basename` (`--`), `printf`/`echo`
      (lowering to `printf`), `trueCmd`, `falseCmd`, `commandCheck`, `exit`.
-  3. 4-stage compiler skeleton (`Nel`, `ErrorCode` `ES001`-`ES022`,
+  3. 4-stage compiler skeleton (`Nel`, `ErrorCode` `ES001`-`ES023`,
      `AuditRule`, `ScriptError`, `CompileConfig`, `ProtectiveOptions`,
      `EmitSh.compile`) wiring a non-short-circuiting `ListBuffer[ScriptError]`
      across Stages 1-3 into Stage 4.
   4. Stage 4 core POSIX renderer (`CR-5` standalone defaults, `CR-6`):
      minimal quoting, operator precedence, shebang, `PR-2` header (`# emitsh: target=posix-2017`),
      configurable `set -eu`, command-position `=` and reserved-word quoting,
-     `${10}`/`${1}` digit lookahead, lone-RHS quote omission, `${1+"$@"}`,
+     `${10}`/`${1}` digit lookahead, lone-RHS quote omission, `"$@"`,
      arithmetic parenthesization, and `&&`/`||` `{ ...; }` grouping.
   5. Initial `emitsh-test`: `HostAssert` (`assertCompiles`, `assertFailsWith`,
      `assertSnapshot`, `assertDeterministic` - `VR-7`) and `ShRunner.runScript`
@@ -384,7 +384,7 @@ Benchmark 2.
 ### M6: Tier 1 (`Bash 3.2+`) Backend, Benchmark 3 & Benchmark 4 Completion
 
 **Goal:** Deliver the complete `Bash 3.2+` dialect verified against `bash:3.2`,
-macOS `bash 3.2.57`, and `bash:5.2`, closing all 22 error codes, `PR-2`-`PR-4`,
+macOS `bash 3.2.57`, and `bash:5.2`, closing all 23 error codes, `PR-2`-`PR-4`,
 Benchmark 3, and the Bash half of Benchmark 4.
 
 - **Deliverables:**
@@ -424,7 +424,7 @@ Benchmark 3, and the Bash half of Benchmark 4.
      script (`import emitsh.*`, `import emitsh.bash32.*`).
 - **Exit Criteria:**
   - `sbt "emitshCoreTests/test"` passes dedicated unit, error-accumulation,
-    and hint tests for all 22 `ErrorCode`s (`ES001`-`ES022`) and full `VR-1`
+    and hint tests for all 23 `ErrorCode`s (`ES001`-`ES023`) and full `VR-1`
     negative suites for `PR-1`, `PR-3`, `PR-4`, `PR-5`, `SR-1`-`SR-11`, and
     `AR-6`.
   - Benchmark 3 and Benchmark 4 (both POSIX and Bash 3.2+ scripts) compile
@@ -556,12 +556,12 @@ Section 1.2.)
 | **`SR-4`, `SR-7`** | **M2** (types M1) | Automated (`VR-1` negative tests + M2 execution/snapshot tests). |
 | **`SR-8`, `SR-9`** | **M3** (macros M1) | Automated (`VR-1` type/macro rejections + Stage 3 `ES002`/`ES008` tests). |
 | **`SR-10`** | **M7** (core M2-M3) | Automated (quoting snapshots + `VR-6` `Adversarial` corpus on `VR-4` shells). |
-| **`SR-11`** | **M6** (POSIX M1-M2) | Automated (`VR-1` spread rejection + `${1+"$@"}` & `${arr[@]+"${arr[@]}"}` shell tests). |
+| **`SR-11`** | **M6** (POSIX M1-M2) | Automated (`VR-1` spread rejection + `"$@"` & `${arr[@]+"${arr[@]}"}` shell tests). |
 | **`FR-1`, `FR-3`, `FR-5`-`FR-7`, `AR-1`, `AR-7`** | **M2** (core cleanup M0) | Automated (unit/snapshot tests + Benchmark 1 on `VR-4` shells + `shellcheck`). |
 | **`FR-2`, `FR-4`, `FR-8`-`FR-14`, `FR-30`** | **M3** (core `FR-2` M2) | Automated (unit/snapshot/Stage 3 tests + execution on all `POSIX.1-2017` `VR-4` shells). |
 | **`FR-15`, `FR-29`, `AR-3`, `CR-4`** | **M5** (hoisting M4, `UnusedPureVar` M3) | Automated (Stage 1/3 tests `ES009`/`ES012`, signal tests, Benchmark 2). |
 | **`FR-16`, `AR-2`, `AR-5`, `CR-1`, `VR-3`** | **M4** (script `FR-16` M3) | Automated (4-stage tests, `ES001`/`ES005`/`ES006`, `ShRunner.runFn`, Benchmark 4 POSIX). |
-| **`FR-17`-`FR-22`, `FR-28`, `AR-4`, `AR-8`, `CR-2`, `CR-3`, `CR-5`, `CR-6`** | **M6** (POSIX M2-M5) | Automated (all `ES001`-`ES022` tests, determinism/snapshot suites, Benchmark 3 & 4 on `VR-4`). |
+| **`FR-17`-`FR-22`, `FR-28`, `AR-4`, `AR-8`, `CR-2`, `CR-3`, `CR-5`, `CR-6`** | **M6** (POSIX M2-M5) | Automated (all `ES001`-`ES023` tests, determinism/snapshot suites, Benchmark 3 & 4 on `VR-4`). |
 | **`FR-23`-`FR-27`** | **v1.1 (Deferred)** | Out of v1 scope (`Bash44` placeholder in M1; tracked in `docs/refusals.md` / `ARCHITECTURE.md` Section 9). |
 | **`IR-1`-`IR-4`** | **M7** (`IR-1` emit M4) | Automated (Library sourcing from legacy `.sh`, `externShFn`, `unsafeRawSh`, `DiffRunner`, Benchmark 5). |
 | **`VR-1`, `VR-2`, `VR-4`, `VR-5`, `VR-6`** | **M7** (setup M0, re-verified M8) | Automated (full negative suite, unit/determinism tests, `VR-4` CI matrix, `shellcheck`, `Adversarial` corpus). |

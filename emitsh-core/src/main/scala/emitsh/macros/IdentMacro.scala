@@ -46,13 +46,13 @@ object IdentMacro:
   /** Read-only in Bash, with `--posix` as well. dash and BusyBox would let a script assign them, but `sh`
     * is Bash on macOS, and a POSIX library can be used in a Bash script.
     */
-  private val ReadOnly = Set("PPID", "UID", "EUID", "BASH_VERSINFO", "BASHOPTS", "SHELLOPTS")
+  private[emitsh] val ReadOnly = Set("PPID", "UID", "EUID", "BASH_VERSINFO", "BASHOPTS", "SHELLOPTS")
 
   /** Assigning these succeeds, and then the shell sets another value: at once, at the next command, or as a
     * matter of course in a script, as `cd` does with PWD. In dash, BusyBox or Bash from 3.2 on; Bash sets
     * LINES and COLUMNS only on a terminal. PIPESTATUS keeps the value, but no longer holds what it is for.
     */
-  private val NotKept = Set(
+  private[emitsh] val NotKept = Set(
     "_", "BASHPID", "BASH_ARGC", "BASH_ARGV", "BASH_COMMAND", "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE",
     "BASH_SUBSHELL", "COLUMNS", "DIRSTACK", "EPOCHREALTIME", "EPOCHSECONDS", "FUNCNAME", "GROUPS", "HISTCMD",
     "LINENO", "LINES", "OLDPWD", "OPTIND", "PIPESTATUS", "PWD", "RANDOM", "SECONDS", "SRANDOM",

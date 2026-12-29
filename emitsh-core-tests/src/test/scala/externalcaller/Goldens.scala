@@ -10,7 +10,7 @@ object Goldens:
 
   private val head = "#!/bin/sh\n# emitsh: target=posix-2017\nset -eu\n"
 
-  private def posix(name: String, script: () => Script[?, ?], shell: String): Golden =
+  def posix(name: String, script: () => Script[?, ?], shell: String): Golden =
     Golden(name, script, s"$head\n${shell.stripMargin.stripPrefix("\n")}")
 
   def words = Target.Posix2017.script:
@@ -46,7 +46,7 @@ object Goldens:
       run(echo(str"no home in $here").stdoutToStderr)
       exit(2)
     })
-    home := capture(cmd("cat", "/etc/home") | cmd("tr", "-d", " ")) orElse (home := "/root")
+    home := capture(cmd("cat", "/etc/home") | cmd("tr", "-d", " ")).unsafeLastStatus orElse (home := "/root")
     home := capture(cmd("cat", "/etc/home")) orElse run(trueCmd && echo("none"))
     home := capture(cmd("cat", "/etc/home")) orElse (())
     home := capture(cmd("cat", "/etc/home")) orElse saveLastStatus(status)
@@ -85,7 +85,8 @@ object Goldens:
 
   def bash = Target.Bash32.withCaps(Caps.mktemp).script(run(pwd()))
 
-  val all: List[Golden] = List(
+  // A def, because the other goldens are built with `posix` of this object.
+  def all: List[Golden] = List(
     Golden("an empty script", () => Target.Posix2017.script(()), head),
     posix("words", () => words,
       """
@@ -177,7 +178,7 @@ object Goldens:
         |'if' then | 'a=b' a=b | 'my tool'
         |printf -- '-%s-\n' x && printf '%s\t%s\n' && printf '\\\n'
         |CDPATH='' cd -- ./- || false
-        |wrapped -x ${1+"$@"} end
+        |wrapped -x "$@" end
         |status=$?
         |exit "$status"
         |"""),
@@ -192,7 +193,7 @@ object Goldens:
       CompileConfig(protectiveOptions = ProtectiveOptions(errexit = false, nounset = false))),
     Golden("no protective option", () => bash, "#!/usr/bin/env bash\n# emitsh: target=bash-3.2+ caps=mktemp\n\npwd -P\n",
       CompileConfig(protectiveOptions = ProtectiveOptions(errexit = false, nounset = false, pipefail = Some(false)))),
-  )
+  ) ::: ControlFlowGoldens.all
 
   trait Flock extends Capability
   private def twoCapabilities =

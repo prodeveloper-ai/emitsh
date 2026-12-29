@@ -28,6 +28,7 @@ enum ErrorCode(val id: String):
   case NonTerminatingFallback extends ErrorCode("ES020")
   case ExportedNumParam extends ErrorCode("ES021")
   case UncheckedNumRead extends ErrorCode("ES022")
+  case HiddenPipeFailure extends ErrorCode("ES023")
 
 /** The checks that an author can switch off. */
 enum AuditRule(val code: ErrorCode):
