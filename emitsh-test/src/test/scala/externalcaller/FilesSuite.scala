@@ -334,9 +334,15 @@ class FilesSuite extends AnyFunSuite, ParallelTestExecution:
     }
 
   inEveryShell("FR-31: names that are no UTF-8 are found too"): shell =>
-    val script = posix:
+    def makeFiles(using Builder[Posix2017, Capability]) =
       sh(cmd("mkdir", "in"))
       sh(cmd("sh", "-c", ": >\"in/$(printf 'x\\377y.log')\"; : >\"in/$(printf 'y\\377')\""))
+    assume(
+      ShRunner.runScript(posix(makeFiles), shell).exitCode == 0,
+      "the file system refuses a name that is no UTF-8, as that of macOS does"
+    )
+    val script = posix:
+      makeFiles
       forEachFile("file", path("in"), glob("x*.log")): file =>
         sh(cmd("rm", "--", file))
         sh(show("gone"))
