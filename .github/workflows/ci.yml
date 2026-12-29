@@ -57,9 +57,9 @@ jobs:
         with: { distribution: temurin, java-version: '21' }
       - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895  # v1.6.1
       - run: ci/compile-times.sh
-  # The stock Bash 3.2.57 of macOS, which no container has.
+  # The stock Bash 3.2.57 of macOS, which no container has. On Intel, because GitHub is short of the other machines.
   macos-bash:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
