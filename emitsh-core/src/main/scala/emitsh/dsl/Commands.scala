@@ -1,7 +1,7 @@
 package emitsh.dsl
 
 import emitsh.ast as Ast
-import emitsh.ast.WordPart
+import emitsh.ast.{OwnCommand, WordPart}
 import emitsh.types.*
 
 /** Any program with any arguments. Each argument reaches the program as it is written here, as one word. */
@@ -18,16 +18,16 @@ def cd(dir: Expr[Path]): Command[Silent] =
   val target = dir.word.parts match
     case List(WordPart.Lit("-")) => path("./-")
     case _                       => dir
-  Command.of[Silent](Ast.Word.lit("cd"), Seq("--", target)).withEnv("CDPATH", "")
+  Command.own[Silent](OwnCommand.Cd, "--", target).withEnv("CDPATH", "")
 
 /** The current directory, with symbolic links resolved: `pwd -P`. */
-def pwd(): Command[Path] = Command.of(Ast.Word.lit("pwd"), Seq("-P"))
+def pwd(): Command[Path] = Command.own(OwnCommand.Pwd, "-P")
 
 /** The directory part of a path: `dirname -- path`. In a capture, a name that ends in a newline loses it. */
-def dirname(path: Expr[Path]): Command[Path] = Command.of(Ast.Word.lit("dirname"), Seq("--", path))
+def dirname(path: Expr[Path]): Command[Path] = Command.own(OwnCommand.Dirname, "--", path)
 
 /** The last part of a path: `basename -- path`. */
-def basename(path: Expr[Path]): Command[Str] = Command.of(Ast.Word.lit("basename"), Seq("--", path))
+def basename(path: Expr[Path]): Command[Str] = Command.own(OwnCommand.Basename, "--", path)
 
 /** Prints its arguments as `format` says: `printf("%s\n", name)`. The format is a text of the script's author,
   * because the shell would read `%` and `\` in a value from outside as instructions.
@@ -35,7 +35,7 @@ def basename(path: Expr[Path]): Command[Str] = Command.of(Ast.Word.lit("basename
   * A newline or a tab in the format is written `\n` or `\t`, which `printf` reads as the same.
   */
 def printf(format: String, args: WordArg*): Command[Str] =
-  Command.of(Ast.Word.lit("printf"), operands(oneLine(format)) ++ args)
+  Command.own(OwnCommand.Printf, operands(oneLine(format)) ++ args*)
 
 private def oneLine(format: String): String =
   val out = StringBuilder()
@@ -60,10 +60,10 @@ def echo(args: Arg*): Command[Str] =
   printf("%s\n", new WordExpr(line))
 
 /** Succeeds. */
-val trueCmd: Command[Silent] = Command.of(Ast.Word.lit("true"), Nil)
+val trueCmd: Command[Silent] = Command.own(OwnCommand.True)
 
 /** Fails with status 1. */
-val falseCmd: Command[Silent] = Command.of(Ast.Word.lit("false"), Nil)
+val falseCmd: Command[Silent] = Command.own(OwnCommand.False)
 
 /** Succeeds when the shell finds a command of this name, and prints nothing: `command -v name >/dev/null 2>&1`.
   *
@@ -76,7 +76,7 @@ def commandCheck(name: Arg): SilencedCmd =
       "commandCheck takes the name of a command, and this is a path: dash and BusyBox find any file or directory there, " +
         "one that cannot run too. To check a path, write cmd(\"test\", \"-f\", file) && cmd(\"test\", \"-x\", file)."
     )
-  Command.of[Str](Ast.Word.lit("command"), "-v" +: operands(name)).discardAll
+  Command.own[Str](OwnCommand.Command, "-v" +: operands(name)*).discardAll
 
 /** `--` before an operand that could be taken for an option, which a literal without a dash cannot. */
 private def operands(first: Arg): Seq[WordArg] = wordOf(first).parts match

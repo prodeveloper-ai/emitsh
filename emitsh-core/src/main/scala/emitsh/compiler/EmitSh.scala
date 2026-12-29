@@ -1,8 +1,7 @@
 package emitsh.compiler
 
-import scala.annotation.unused
 import scala.collection.mutable.ListBuffer
-import emitsh.ast.{CompilationUnit, Script, Stmt}
+import emitsh.ast.{CompilationUnit, FnDef, Stmt}
 import emitsh.target.{Capability, CapSpec, ShellTarget, TargetId}
 
 object EmitSh:
@@ -18,15 +17,14 @@ object EmitSh:
   ): Either[Nel[ScriptError], String] =
     val errors = ListBuffer.empty[ScriptError]
     try
-      val linked      = Link(unit, errors)
-      val transformed = Transform(linked, errors)
-      val unused      = UnusedVars.of(transformed.main)
-      Verify(transformed, unused, config, errors)
+      val linked   = Link(unit, config, errors)
+      val hygienic = Transform(linked)
+      val unused   = UnusedVars.of(hygienic, linked.functions)
+      Verify(linked, hygienic, unused, config, errors)
       errors.toList match
         case Nil =>
-          val kept = if config.deadCodeElimination.getOrElse(true) then UnusedVars.without(transformed.main, unused)
-          else transformed.main
-          Right(Render(transformed.copy(main = kept), config))
+          val drops = config.deadCodeElimination.getOrElse(!linked.isLibrary)
+          Right(Render(linked, if drops then UnusedVars.without(hygienic, unused) else hygienic, config))
         case head :: tail => Left(Nel(head, tail))
     catch
       // The stages follow the nesting of the script, and the stack of the thread sets the limit.
@@ -36,16 +34,12 @@ object EmitSh:
             "with define."
         )
 
-/** A script as the stages hand it on. */
-private[compiler] final case class LinkedScript(targetId: TargetId, caps: CapSpec[?], main: List[Stmt])
-
-/** Stage 1: collects what one file must hold. */
-private[compiler] object Link:
-  def apply(unit: CompilationUnit[?, ?], @unused errors: ListBuffer[ScriptError]): LinkedScript = unit match
-    case script: Script[?, ?] => LinkedScript(script.targetId, script.caps, script.main)
-
-/** Stage 2: rewrites what the target shell cannot take as it was written. Statements outside of functions need
-  * nothing.
-  */
-private[compiler] object Transform:
-  def apply(script: LinkedScript, @unused errors: ListBuffer[ScriptError]): LinkedScript = script
+/** A unit as the stages hand it on. `exports` are the functions that a library is for, and None for a script. */
+private[compiler] final case class LinkedScript(
+    targetId: TargetId,
+    caps: CapSpec[?],
+    main: List[Stmt],
+    functions: Functions,
+    exports: Option[List[FnDef]],
+):
+  def isLibrary: Boolean = exports.isDefined

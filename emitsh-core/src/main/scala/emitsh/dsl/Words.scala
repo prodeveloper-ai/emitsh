@@ -51,7 +51,7 @@ inline def lastStatus: Expr[Num] = scala.compiletime.error(
 /** `$$`: the process id of the shell that runs the script, also inside a capture or a pipe. */
 val shellPid: Expr[Num] = special("$")
 
-private def special[A <: Str](symbol: String): Expr[A] = new WordExpr(Ast.Word(WordPart.SpecialParam(symbol)))
+private def special[A <: Str](symbol: String): Expr[A] = new WordExpr(Ast.Word(WordPart.SpecialParam(symbol, None)))
 
 /** `$1`, `$2` and so on: an argument of the script. The type is the author's claim: the caller can pass anything.
   * So it cannot be a number, which is read as `parseNum(arg[Str](1)) orElse exit(1)`.
@@ -153,10 +153,10 @@ private def arithmetic(left: NumArg, op: String, right: NumArg): Expr[Num] =
 
 private def operand(value: NumArg): ArithExpr =
   wordOf(value).parts match
-    case List(WordPart.Lit(text))                 => ArithExpr.Lit(text)
-    case List(WordPart.VarRef(name, Some(owner))) => ArithExpr.VarRef(name, owner)
-    case List(WordPart.SpecialParam(symbol))      => ArithExpr.SpecialParam(symbol)
-    case List(WordPart.Arith(expr))               => expr
-    case List(part: WordPart.ParamExpand)         => ArithExpr.Expand(part)
+    case List(WordPart.Lit(text))                   => ArithExpr.Lit(text)
+    case List(WordPart.VarRef(name, Some(owner)))   => ArithExpr.VarRef(name, owner)
+    case List(WordPart.SpecialParam(symbol, owner)) => ArithExpr.SpecialParam(symbol, owner)
+    case List(WordPart.Arith(expr))                 => expr
+    case List(part: WordPart.ParamExpand)           => ArithExpr.Expand(part)
     // Text from outside, captures, and words of several parts are no numbers.
     case parts => throw IllegalStateException(s"this is no number: $parts")

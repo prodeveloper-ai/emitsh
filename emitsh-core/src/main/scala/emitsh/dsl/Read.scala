@@ -1,6 +1,6 @@
 package emitsh.dsl
 
-import emitsh.ast.{AndOr, ArgItem, AssignRhs, Pipeline, Stmt, Word}
+import emitsh.ast.{AndOr, AssignRhs, OwnCommand, Pipeline, Stmt, Word}
 import emitsh.macros.{Checked, IdentMacro}
 import emitsh.target.{Capability, Posix2017, ShellTarget}
 import emitsh.types.*
@@ -39,9 +39,8 @@ def checkedDefineRead(name: Checked[IdentMacro.VarName, String], rawMode: Boolea
     b: Builder[Posix2017, Capability]
 ): Var[Str] =
   val variable = empty(name)
-  val isLine   =
-    Pipeline.Cmd(Nil, Word.lit("["), List(Word.lit("-n"), variable.word, Word.lit("]")).map(ArgItem.Single(_)), Nil)
-  b.emit(Stmt.Run(AndOr.Or(read(variable, rawMode).ast, AndOr.Single(isLine))))
+  val isLine   = Command.own[Silent](OwnCommand.Test, "-n", variable, "]")
+  b.emit(Stmt.Run(AndOr.Or(read(variable, rawMode).ast, isLine.ast)))
   variable
 
 /** Runs the body for every line of standard input, or of the input that the redirections give:
@@ -76,5 +75,5 @@ def checkedWhileRead[T <: ShellTarget, C <: Capability](
 
 /** A variable has a value before anything reads into it. */
 private def empty(name: Checked[IdentMacro.VarName, String])(using b: Builder[?, ?]): Var[Str] =
-  b.emit(Stmt.Assign(name.proven, b.scopeId, AssignRhs.WordRhs(Word.lit(""), Nil)))
+  b.emit(Stmt.Assign(name.proven, b.scopeId, AssignRhs.WordRhs(Word.lit(""), Nil), isNumber = false))
   new Var(name.proven, b.scopeId)

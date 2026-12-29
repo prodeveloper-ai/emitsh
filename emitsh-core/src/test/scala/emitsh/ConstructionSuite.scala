@@ -22,7 +22,7 @@ class ConstructionSuite extends AnyFunSuite:
       Word.lit("3"),
       Word(WordPart.VarRef("file", Some(fileVar.ownerScopeId))),
       Word(WordPart.VarRef("HOME", None)),
-      Word(WordPart.SpecialParam("1")),
+      Word(WordPart.SpecialParam("1", None)),
     )
     assert(command.node ==
       PipelineNode.Cmd(Nil, Word.lit("/etc/hosts"), words.map(ArgItem.Single(_)) :+ ArgItem.AllPositional, Nil))

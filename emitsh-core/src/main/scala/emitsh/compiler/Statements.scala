@@ -10,9 +10,20 @@ import emitsh.ast.*
   * A shell knows a variable by its name alone, so the name counts here, and not the Scala value that stands for it: two
   * variables of one name would let text into a `Var[Num]`, and Bash runs the commands in a text that it calculates with.
   *
+  * @param function the function whose body this is, and None for the statements of the script itself. The variables of a function
+  *   get names of their own, so there one of the environment never is one of them
   * @param hidesPipes whether the shell reports only the last command of a pipe
+  * @param forAnyCaller whether other shell scripts call the functions, with whatever arguments
   */
-private[compiler] final class Statements(context: String, hidesPipes: Boolean, errors: ListBuffer[ScriptError]):
+private[compiler] final class Statements(
+    function: Option[FnDef],
+    hidesPipes: Boolean,
+    forAnyCaller: Boolean,
+    functions: Functions,
+    errors: ListBuffer[ScriptError],
+):
+  private val context = function.fold("script:main")(fn => s"fn:${fn.name}")
+
   private type Handle = (String, ScopeId)
 
   /** What holds before a statement. What a block changes in it ends with the block, because the block may not run.
@@ -24,6 +35,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
     * @param jobs the variables with the process id of a job
     * @param foreign those that a shell around this subshell has started, which alone can wait for them
     * @param repeated what the loops around the statement define anywhere: it is there from their second turn on
+    * @param canReturn whether the statement is in a function, and not in a subshell inside it, which is a shell of its own
     */
   private final case class State(
       visible: Map[Handle, Int] = Map.empty,
@@ -33,6 +45,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       jobs: Set[Handle] = Set.empty,
       foreign: Set[Handle] = Set.empty,
       repeated: Set[String] = Set.empty,
+      canReturn: Boolean = false,
   )
 
   /** A text that is being checked: how many loops are around the definition of its variable, and around the check. */
@@ -45,7 +58,61 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   /** The variables of the environment that the script has changed so far. */
   private val changed = mutable.Set.empty[String]
 
-  def check(main: List[Stmt]): Unit = block(main, State())
+  def check(stmts: List[Stmt]): Unit =
+    function.foreach(arguments(_, stmts))
+    block(stmts, State(canReturn = function.isDefined))
+
+  /** `$1` is the first argument of the function and not of the script, and stays the parameter only while nothing moves it. */
+  private def arguments(fn: FnDef, body: List[Stmt]): Unit =
+    val moves = Tree.all(body).collectFirst:
+      case Stmt.Shift(_)                                                  => "shift"
+      case Stmt.SetPositional(_)                                          => "setArgs"
+      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("shift") => "cmd(\"shift\")"
+      case cmd: Pipeline.Cmd if Invocation.of(cmd).name.contains("set") && setsArguments(Invocation.of(cmd).args) =>
+        "cmd(\"set\", ...)"
+    if !fn.takesMore then
+      if fn.fixedArity > 0 then
+        for call <- moves do
+          error(
+            ErrorCode.InvalidControlFlow,
+            s"$call changes what $$1 is, and this function has its parameters there: a parameter that is a number could become any text",
+            "Write the function with shFnVarargs, whose parameters stay as they are, or go through allArgs with forEach.",
+          )
+      else if moves.isEmpty then
+        val used = Tree.all(body).collectFirst:
+          case WordPart.SpecialParam(symbol, None) if isArgument(symbol)  => symbol
+          case ArithExpr.SpecialParam(symbol, None) if isArgument(symbol) => symbol
+          case ArgItem.AllPositional                                      => "@"
+        for symbol <- used do foreignArgument(symbol, "it has none")
+      val beyond = Tree.all(body).collectFirst:
+        case WordPart.SpecialParam(symbol, None)
+            if fn.fixedArity > 0 && symbol.forall(_.isDigit) && symbol != "0" && symbol.toInt > fn.fixedArity => symbol
+      for symbol <- beyond do foreignArgument(symbol, s"it has ${fn.fixedArity}")
+
+  private def foreignArgument(symbol: String, has: String): Unit =
+    val call = symbol match
+      case "#"    => "argCount"
+      case "@"    => "allArgs"
+      case number => s"arg($number)"
+    error(
+      ErrorCode.CrossScopeVarLeak,
+      s"$call in a function is about the arguments of the function, not of the script, and $has",
+      "Give the function a parameter for it, with shFn1 to shFn3, or shFnVarargs for any number of them, and pass the argument in the call.",
+    )
+
+  private def isArgument(symbol: String): Boolean = symbol == "#" || (symbol != "0" && symbol.forall(_.isDigit))
+
+  /** `set -x` and `set -o noglob` leave the arguments alone. */
+  @tailrec
+  private def setsArguments(args: List[ArgItem]): Boolean = args match
+    case Nil         => false
+    case arg :: rest => arg.literal match
+        case Some("-")                                   => rest.nonEmpty
+        case Some(text) if text.matches("[-+][A-Za-z]+") =>
+          // Each o takes the name of an option from the next argument.
+          val names = rest.take(text.count(_ == 'o'))
+          names.contains(ArgItem.AllPositional) || setsArguments(rest.drop(names.size))
+        case _ => true
 
   private def block(stmts: List[Stmt], before: State): Unit =
     val _ = run(stmts, before)
@@ -77,11 +144,17 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       before
     case Stmt.Return(code) =>
       status(code, before)
-      error(
-        ErrorCode.InvalidControlFlow,
-        "returnCode stands outside of a shell function, where the shells do not agree on what it does",
-        "Write exit to end the script.",
-      )
+      if !before.canReturn then
+        error(
+          ErrorCode.InvalidControlFlow,
+          if function.isEmpty then
+            "returnCode stands outside of a shell function, where the shells do not agree on what it does"
+          else
+            "returnCode stands in a subshell, which is a copy of the shell and cannot end the function outside of it"
+          ,
+          if function.isEmpty then "Write exit to end the script."
+          else "Write exit to end the subshell. The function then ends with that status, if it is not 0.",
+        )
       before
     case Stmt.Break(levels) =>
       leaves("breakLoop", levels, before)
@@ -89,7 +162,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
     case Stmt.Continue(levels) =>
       leaves("continueLoop", levels, before)
       before
-    case Stmt.Assign(name, scopeId, value) =>
+    case Stmt.Assign(name, scopeId, value, _) =>
       val after = assign(name, value, before, before.loops, () => define(name))
       declared(name, scopeId, after)
     case Stmt.Reassign(name, owner, value) =>
@@ -118,9 +191,9 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
         block(body, before)
       block(elseBody, before)
       before
-    case Stmt.While(cond, body, redirects)                 => loop(List(cond), body, redirects, before)
-    case Stmt.Until(cond, body, redirects)                 => loop(List(cond), body, redirects, before)
-    case Stmt.ForIn(name, scopeId, items, body, redirects) =>
+    case Stmt.While(cond, body, redirects)                    => loop(List(cond), body, redirects, before)
+    case Stmt.Until(cond, body, redirects)                    => loop(List(cond), body, redirects, before)
+    case Stmt.ForIn(name, scopeId, items, body, redirects, _) =>
       // The shell evaluates the items once, before the first turn.
       words(redirects ::: items, before)
       define(name)
@@ -133,7 +206,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       before
     case Stmt.Subshell(body, redirects) =>
       words(redirects, before)
-      block(body, before.copy(outside = before.loops, foreign = before.jobs))
+      block(body, before.copy(outside = before.loops, foreign = before.jobs, canReturn = false))
       before
     case Stmt.Group(body, redirects) =>
       words(redirects, before)
@@ -168,10 +241,10 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   /** What holds at the start of every turn of a loop with these statements. */
   private def turn(repeated: List[Stmt], before: State): State =
     val again = Tree.all(repeated).collect:
-      case Stmt.Assign(name, _, _)            => name
+      case Stmt.Assign(name, _, _, _)         => name
       case Stmt.SaveLastStatus(name, _, true) => name
       case Stmt.Background(_, name, _)        => name
-      case Stmt.ForIn(name, _, _, _, _)       => name
+      case Stmt.ForIn(name, _, _, _, _, _)    => name
     before.copy(loops = before.loops + 1, repeated = before.repeated ++ again)
 
   /** `break` and `continue` leave as many loops as `levels` says, `continue` all but the body of the last. */
@@ -188,7 +261,10 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       error(
         ErrorCode.InvalidControlFlow,
         s"$call${levels.fold("")(n => s"($n)")} cannot leave a loop here: $around",
-        if here == 0 then "Write it inside the body of a loop, or use exit to end the script."
+        if here == 0 && function.isDefined then
+          "Write it inside the body of a loop. A function cannot leave a loop around its call: give a status back with returnCode, and " +
+            "ask for it there with when(succeeds(...))."
+        else if here == 0 then "Write it inside the body of a loop, or use exit to end the script."
         else s"Count the loops from the inside, from 1 to $here.",
       )
     else
@@ -258,16 +334,111 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
           s"and $held would hold a text that is no number",
         "Give the result of the division to a variable with define first, before the parseNum, and use that in the fallback.",
       )
+    case Pipeline.CallFn(fn, _, _) if before.unchecked.nonEmpty && divides(fn).isDefined =>
+      val held = before.unchecked.keys.toList.sorted.map(n => s"\"$n\"").mkString(" and ")
+      once(
+        ErrorCode.NonTerminatingFallback,
+        s"the fallback of parseNum calls \"${fn.name}\", and ${divides(fn).mkString} divides by a number that could be zero. Bash would " +
+          s"then leave the whole fallback and go on after it, and $held would hold a text that is no number",
+        "Call the function before the parseNum, or leave the division out of it.",
+      )
     case pipe: Pipeline.Pipe       => lostReads(pipe)
     case capture: WordPart.Capture =>
       lostReads(capture)
-      if hidesPipes && !capture.anyPipe then pipes(capture.andOr).foreach(hiddenFailure)
+      if hidesPipes && !capture.anyPipe then
+        for (stages, fn) <- hiding(capture.andOr) do hiddenFailure(stages, fn)
     case Pipeline.ReadInto(name, owner, _, _, _)                                     => use(name, owner, before)
     case WordPart.VarRef(name, owner)                                                => read(name, owner, before)
     case ArithExpr.VarRef(name, owner)                                               => read(name, Some(owner), before)
     case WordPart.ParamExpand(WordPart.VarRef(name, None), ParamOp.AssignDefault(_)) => change(name, before)
+    case WordPart.SpecialParam(symbol, Some(owner))                                  => parameter(symbol, owner)
+    case ArithExpr.SpecialParam(symbol, Some(owner))                                 => parameter(symbol, owner)
     case redirect: Redirect                                                          => redirection(redirect)
     case _                                                                           => ()
+
+  private def parameter(symbol: String, owner: ScopeId): Unit =
+    if !function.exists(_.scopeId == owner) then
+      once(
+        ErrorCode.CrossScopeVarLeak,
+        s"parameter $symbol of a function is used outside of that function, where $$$symbol is another argument",
+        "Use a parameter only in the body that gets it. A function gives a value back by printing it: define(\"x\", capture(f(...)) orElse exit(1)).",
+      )
+
+  /** The name of the function in which a division could fail, starting from this one. */
+  private def divides(fn: FnDef): Option[String] = functions.reachable(List(fn)).find(f =>
+    Tree.all(f.body).exists { case division: ArithExpr.BinOp => isUncertain(division); case _ => false }
+  ).map(f => s"\"${f.name}\"")
+
+  /** The pipes behind a capture, each as its commands, with the function that has it. A function prints into the capture that
+    * calls it, and gives it its status.
+    */
+  private def hiding(capture: AndOr): List[(List[Pipeline], Option[FnDef])] =
+    val seen  = mutable.Set.empty[(String, Boolean)]
+    val left  = mutable.Queue((Option.empty[FnDef], List(Ran(capture, prints = true, isAsked = false))))
+    val found = ListBuffer.empty[(List[Pipeline], Option[FnDef])]
+    while left.nonEmpty do
+      val (fn, commands) = left.dequeue()
+      for ran <- commands; stages <- pipelines(ran.commands) do
+        // What a condition asks counts by what it prints. Its status is an answer, and the function looks at it.
+        val prints = ran.prints && !printsElsewhere(redirectsOf(stages.last))
+        if prints || !ran.isAsked then
+          if stages.sizeIs > 1 then found += stages -> fn
+          for case call: Pipeline.CallFn <- stages; called <- functions.get(call.fn.name) do
+            val reaches = prints && !printsElsewhere(call.redirects)
+            if seen.add((called.name, reaches)) then
+              left += Some(called) -> commandsOf(called.body, reaches)
+    found.toList
+
+  /** Commands that a function runs: whether their output is that of the function, and whether a condition asks for their status. */
+  private final case class Ran(commands: AndOr, prints: Boolean, isAsked: Boolean)
+
+  private def commandsOf(body: List[Stmt], prints: Boolean): List[Ran] = body.flatMap:
+    case Stmt.Run(commands)                     => List(Ran(commands, prints, isAsked = false))
+    case Stmt.Background(commands, _, _)        => List(Ran(commands, prints, isAsked = false))
+    case Stmt.If(branches, elseBody, redirects) =>
+      val here = prints && !printsElsewhere(redirects)
+      branches.flatMap((cond, inside) => asked(cond, here) ::: commandsOf(inside, here)) ::: commandsOf(elseBody, here)
+    case Stmt.While(cond, inside, redirects)       => loopOf(cond, inside, prints && !printsElsewhere(redirects))
+    case Stmt.Until(cond, inside, redirects)       => loopOf(cond, inside, prints && !printsElsewhere(redirects))
+    case Stmt.ForIn(_, _, _, inside, redirects, _) => commandsOf(inside, prints && !printsElsewhere(redirects))
+    case Stmt.Match(_, branches, redirects) => commandsOf(branches.flatMap(_._2), prints && !printsElsewhere(redirects))
+    case Stmt.Subshell(inside, redirects)   => commandsOf(inside, prints && !printsElsewhere(redirects))
+    case Stmt.Group(inside, redirects)      => commandsOf(inside, prints && !printsElsewhere(redirects))
+    case Stmt.Assign(_, _, value, _)        => commandsOf(fallbackOf(value), prints)
+    case Stmt.Reassign(_, _, value)         => commandsOf(fallbackOf(value), prints)
+    case Stmt.SaveLastStatus(_, _, _) | Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_) |
+        Stmt.SetPositional(_) | Stmt.ExecRedirects(_) | Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(
+          _
+        ) => Nil
+
+  private def loopOf(cond: Cond, body: List[Stmt], prints: Boolean): List[Ran] = asked(cond, prints) :::
+    commandsOf(body, prints)
+
+  private def asked(cond: Cond, prints: Boolean): List[Ran] = cond match
+    case Cond.Succeeds(commands) => List(Ran(commands, prints, isAsked = true))
+    case Cond.Not(inner)         => asked(inner, prints)
+    case Cond.And(left, right)   => asked(left, prints) ::: asked(right, prints)
+    case Cond.Or(left, right)    => asked(left, prints) ::: asked(right, prints)
+    case Cond.FileTest(_, _) | Cond.StrTest(_, _) | Cond.StrCmp(_, _, _) | Cond.NumCmp(_, _, _) => Nil
+
+  private def fallbackOf(value: AssignRhs): List[Stmt] = value match
+    case AssignRhs.WordRhs(_, fallback)                            => fallback
+    case AssignRhs.ParseNumRhs(_, _, NumFallback.Abort(body))      => body
+    case AssignRhs.ParseNumRhs(_, _, NumFallback.Default(body, _)) => body
+
+  private def redirectsOf(command: Pipeline): List[Redirect] = command match
+    case single: Redirectable => single.redirects
+    case Pipeline.Pipe(_, _)  => Nil
+
+  /** Whether what is printed surely does not go where it would without these redirections. A copy of a file descriptor other than
+    * that of the errors could lead back there, and so could the errors once `2>&1` has sent them there.
+    */
+  private def printsElsewhere(redirects: List[Redirect]): Boolean = redirects.reverseIterator.collectFirst {
+    case Redirect.ToFile(Fd.Stdout, _, _)      => true
+    case Redirect.Close(Fd.Stdout)             => true
+    case Redirect.Dup(Fd.Stdout, Fd.Stderr, _) => !redirects.contains(Redirect.Dup(Fd.Stderr, Fd.Stdout))
+    case Redirect.Dup(Fd.Stdout, _, _)         => false
+  }.contains(true)
 
   /** The shell runs these commands in a copy of itself, which takes the line with it when it ends. */
   private def lostReads(commands: Node): Unit =
@@ -281,8 +452,8 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
           "an empty text would count as one empty line. Or write it to a file, and read that with Redirect.stdinFrom.",
       )
 
-  /** The pipes that a capture runs itself, each as its commands, and not those of a capture inside it. */
-  private def pipes(commands: AndOr): List[List[Pipeline]] =
+  /** The pipelines of a list, each as its commands, without those of a capture inside it. */
+  private def pipelines(commands: AndOr): List[List[Pipeline]] =
     def stages(pipeline: Pipeline): List[Pipeline] = pipeline match
       case Pipeline.Pipe(left, right) => stages(left) ::: stages(right)
       case single                     => List(single)
@@ -292,10 +463,12 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       case AndOr.Single(pipeline) :: rest => lists(rest, pipeline :: found)
       case AndOr.And(a, b) :: rest        => lists(b :: a :: rest, found)
       case AndOr.Or(a, b) :: rest         => lists(b :: a :: rest, found)
-    lists(List(commands), Nil).map(stages).filter(_.sizeIs > 1)
+    lists(List(commands), Nil).map(stages)
 
-  /** The first command before the last that can fail. Its failure would show neither in the status nor in the value. */
-  private def hiddenFailure(stages: List[Pipeline]): Unit =
+  /** The first command before the last that can fail. Its failure would show neither in the status nor in the value. `in` is the
+    * function that has the pipe, if the capture does not have it itself.
+    */
+  private def hiddenFailure(stages: List[Pipeline], in: Option[FnDef]): Unit =
     stages.init.indexWhere(mayFail) match
       case -1 => ()
       case i  =>
@@ -310,7 +483,9 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
               s"feed the rest from it: capture(echo(out) | ...). Or"
         once(
           ErrorCode.HiddenPipeFailure,
-          s"the shell reports only the last command of `${text(stages)}` in this capture. Were `$culprit` to end because $why, the script would " +
+          s"the shell reports only the last command of `${text(stages)}` in ${in.fold("this capture")(fn =>
+              s"the function \"${fn.name}\", which a capture calls"
+            )}. Were `$culprit` to end because $why, the script would " +
             "go on with what is left, and a fallback would not run",
           s"$advice, if only the last command counts, write capture(...).unsafeLastStatus.",
         )
@@ -323,7 +498,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       val isText = args.dropWhile(_ == ArgItem.Single(Word.lit("--"))).headOption.exists:
         case ArgItem.Single(Word(List(WordPart.Lit(format)))) => TextFormat.matches(format)
         case _                                                => false
-      program == Word.lit("true") || (program == Word.lit("printf") && isText)
+      program == OwnCommand.True.word || (program == OwnCommand.Printf.word && isText)
     case _ => false
 
   /** A format in which every conversion is `%s`, `%b`, `%c` or `%%`; `%d` fails for a text that is no number. */
@@ -331,13 +506,14 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
 
   /** Whether the shell can stop at this value: under `set -u` at one that is not set. */
   private def maybeNoValue(node: Node): Boolean = node match
-    case WordPart.VarRef(_, None)                             => true
-    case WordPart.SpecialParam(symbol)                        => symbol != "0" && symbol.forall(_.isDigit)
+    case WordPart.VarRef(_, None)             => true
+    case WordPart.SpecialParam(symbol, owner) =>
+      // Scala has seen to it that a call has all arguments, unless another shell script makes it.
+      symbol != "0" && symbol.forall(_.isDigit) && (owner.isEmpty || forAnyCaller)
     case WordPart.ParamExpand(_, ParamOp.OrFail(_))           => true
     case WordPart.ParamExpand(_, ParamOp.Default(_, word))    => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.Alt(word))           => maybeNoValue(word)
     case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) => maybeNoValue(word)
-    case WordPart.ParamExpand(_: Int, _)                      => true
     // The author has accepted a failure in it.
     case WordPart.Capture(_, _)                             => false
     case division: ArithExpr.BinOp if isUncertain(division) => true
@@ -367,7 +543,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
 
   private def read(name: String, owner: Option[ScopeId], before: State): Unit =
     owner.foreach(use(name, _, before))
-    if before.unchecked.contains(name) then
+    if before.unchecked.contains(name) && (owner.isDefined || function.isEmpty) then
       once(
         ErrorCode.UncheckedNumRead,
         s"the fallback of parseNum reads \"$name\", which holds the text that is no number at that moment, and no longer its old value",
@@ -375,7 +551,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
           s"orDefault $name), and then write $name := checked. To print the text, give it to a variable first, as in val text = " +
           "define(\"text\", ...), and read that.",
       )
-    else if owner.isEmpty && !changed(name) && (names(name) || before.repeated(name)) then
+    else if owner.isEmpty && function.isEmpty && !changed(name) && (names(name) || before.repeated(name)) then
       once(
         ErrorCode.DuplicateLocalVar,
         s"envVar reads \"$name\" of the environment after the script has defined its own \"$name\", which has taken its place",
@@ -386,7 +562,7 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
   /** The script gives a variable of the environment another value, exports it or removes it. */
   private def change(name: String, before: State): Unit =
     changed += name
-    if names(name) || before.repeated(name) then taken(name)
+    if function.isEmpty && (names(name) || before.repeated(name)) then taken(name)
 
   private def taken(name: String): Unit =
     once(
@@ -409,9 +585,18 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
       else
         once(
           ErrorCode.CrossScopeVarLeak,
-          s"\"$name\" is not defined in this script before it is used here. It belongs to another script, or to a block that was not " +
-            "given to this one",
-          "Define it in this script. A script gets a value from another one as an argument, or through the environment.",
+          if function.isDefined then
+            s"\"$name\" is not defined in this function before it is used here. It belongs to the script or to another function"
+          else
+            s"\"$name\" is not defined in this script before it is used here. It belongs to a function, to another script, or to a block " +
+              "that was not given to this one"
+          ,
+          if function.isDefined then
+            "Give the value to the function as an argument. A function gives a value back by printing it."
+          else
+            "Define it in this script. A function gives a value back by printing it, define(\"x\", capture(f()) orElse exit(1)), and another " +
+              "script gets one as an argument or through the environment."
+          ,
         )
 
   private def define(name: String): Unit =
@@ -420,9 +605,10 @@ private[compiler] final class Statements(context: String, hidesPipes: Boolean, e
         ErrorCode.DuplicateLocalVar,
         s"\"$name\" is defined twice, and the shell has only one variable of that name, also across blocks",
         s"Give the variable that is there another value with $name := ..., or define the second one under another name. A variable that " +
-          "a loop or a helper of Scala sets again and again is defined before it.",
+          "a loop of Scala sets again and again is defined before it. A helper of Scala that defines a variable writes it anew at every " +
+          "call: make the helper a function of the shell, with Target.Posix2017.shFn0 to shFn3, which can be called again and again.",
       )
-    if changed(name) then taken(name)
+    if function.isEmpty && changed(name) then taken(name)
 
   private def status(code: Either[Int, Word], before: State): Unit =
     code.fold(checkStatus, word => words(List(word), before))

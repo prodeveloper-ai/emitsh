@@ -312,8 +312,8 @@ Library Mode, isolated function testing, and the POSIX half of Benchmark 4.
      - `ES010` (out-of-tier hoisted `FnDef` defense-in-depth),
      - `ES013` / `ES014` inside `ShFn` bodies.
   5. `ShRunner.runFn` in `emitsh-test` (`VR-3`): compiles a `ShFn` + hoisted
-     helpers through all four stages, executes with `PATH` stubs, and warns
-     when stubbing BusyBox applet names under `busybox ash`.
+     helpers through all four stages, executes with `PATH` stubs, and refuses
+     stubs for BusyBox applet names under `busybox ash`.
   6. `examples/demo-libs/` (**Benchmark 4, POSIX half**): two independent
      namespaced `POSIX.1-2017` libraries defining custom `Str` subtypes and
      overlapping local names (`tmp`, `dir`) composed into a `POSIX.1-2017`

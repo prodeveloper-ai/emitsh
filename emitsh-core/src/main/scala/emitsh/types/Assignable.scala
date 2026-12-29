@@ -35,7 +35,7 @@ object Assignable extends AnyNumber:
       case fallible: WithFallback[?] =>
         WordRhs(fallible.capture.word, if fallible.fallback.isEmpty then List(nothing) else fallible.fallback)
 
-    private def nothing: Ast.Stmt = Ast.Stmt.Run(Command.of(Ast.Word.lit(":"), Nil).ast)
+    private def nothing: Ast.Stmt = Ast.Stmt.Run(Command.own(Ast.OwnCommand.Nothing).ast)
 
   given checkedNumber: Assignable[CheckedNum, Num] with
     private[emitsh] def valueOf(value: CheckedNum): AssignRhs = ParseNumRhs(value.source, value.trim, value.onInvalid)

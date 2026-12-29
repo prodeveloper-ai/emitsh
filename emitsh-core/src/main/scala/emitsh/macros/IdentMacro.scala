@@ -2,6 +2,7 @@ package emitsh.macros
 
 import scala.quoted.*
 import emitsh.Product
+import emitsh.ast.OwnCommand
 import emitsh.target.{Capability, Caps, ShellTarget}
 
 /** Checks of names while the caller's code compiles. */
@@ -72,7 +73,10 @@ object IdentMacro:
     "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "times",
     "trap", "unset",
   )
-  private val DeclarationBuiltins = Set("local", "declare", "typeset")
+
+  /** Bash from 4.0 on calls a function of this name in place of every command that it does not find. */
+  private[emitsh] val NotFoundHandler = "command_not_found_handle"
+  private val DeclarationBuiltins     = Set("local", "declare", "typeset")
 
   def varName(name: Expr[String])(using Quotes): Expr[Checked[VarName, String]] =
     val n = identifier(name, "shell variable name")
@@ -115,6 +119,9 @@ object IdentMacro:
       else if SpecialBuiltins(n) then Some("a special builtin of POSIX, which the shell runs instead of a function")
       else if DeclarationBuiltins(n) then Some("a builtin that Bash uses to declare variables")
       else if n == "source" then Some("a builtin that bash --posix, the sh of macOS, runs instead of a function")
+      else if n == NotFoundHandler then Some("the function that Bash calls for every command that it does not find")
+      else if OwnCommand.names(n) then
+        Some(s"a command that ${Product.name} writes into scripts, and the function would run in its place")
       else None
     kind.foreach(k => refuse(s"\"$n\" cannot be a shell function name: it is $k. Choose another name.", name))
     Checked.certify(Expr(n))

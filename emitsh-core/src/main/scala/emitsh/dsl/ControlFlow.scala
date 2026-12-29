@@ -2,7 +2,7 @@ package emitsh.dsl
 
 import emitsh.ast as Ast
 import emitsh.ast.{ArgItem, Stmt}
-import emitsh.macros.{Checked, IdentMacro}
+import emitsh.macros.{Checked, IdentMacro, TypeMacro}
 import emitsh.target.{Capability, Posix2017, ShellTarget}
 import emitsh.types.*
 
@@ -91,15 +91,17 @@ inline def forEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <:
     i: Items[V, A],
     b: Builder[T, C],
 )(body: Builder[T, C] ?=> Var[A] => Unit): Unit =
-  checkedForEach(IdentMacro.checkVarName[Posix2017](name), items*)(body)
+  checkedForEach(IdentMacro.checkVarName[Posix2017](name), TypeMacro.kindOf[A], items*)(body)
 
-/** What [[forEach]] expands to in the caller's code; only its check can make `name`. */
+/** What [[forEach]] expands to in the caller's code; only its checks can make `name` and `kind`. */
 def checkedForEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <: Capability](
     name: Checked[IdentMacro.VarName, String],
+    kind: Checked[TypeMacro.Kind[A], String],
     items: V*
 )(using i: Items[V, A], b: Builder[T, C])(body: Builder[T, C] ?=> Var[A] => Unit): Unit =
   val each     = items.map(i.itemOf).toList
   val variable = name.proven
+  val isNumber = kind.proven == TypeMacro.NumberParam
   var scope = b.scopeId
   val stmts = b.block { inner ?=>
     scope = inner.scopeId
@@ -110,7 +112,8 @@ def checkedForEach[V <: WordArg | RedirectSpec, A <: Str, T <: ShellTarget, C <:
     scope,
     each.collect { case item: ArgItem => item },
     stmts,
-    each.collect { case r: Ast.Redirect => r }
+    each.collect { case r: Ast.Redirect => r },
+    isNumber,
   ))
 
 /** `break`: leaves the loop, or as many loops around this statement as `levels` says. */

@@ -1,7 +1,7 @@
 package emitsh.dsl
 
 import emitsh.ast.Stmt
-import emitsh.macros.{Checked, IdentMacro, LiteralMacro}
+import emitsh.macros.{Checked, IdentMacro, LiteralMacro, TypeMacro}
 import emitsh.target.{Capability, Posix2017}
 import emitsh.types.*
 
@@ -24,14 +24,18 @@ def run(commands: AndOr[?])(using b: Builder[Posix2017, Capability]): Unit = b.e
 inline def define[V, A <: Str](inline name: String, value: V)(using
     Assignable[V, A],
     Builder[Posix2017, Capability],
-): Var[A] = checkedDefine(IdentMacro.checkVarName[Posix2017](name), value)
+): Var[A] = checkedDefine(IdentMacro.checkVarName[Posix2017](name), TypeMacro.kindOf[A], value)
 
-/** What [[define]] expands to in the caller's code; only its check can make `name`. */
-def checkedDefine[V, A <: Str](name: Checked[IdentMacro.VarName, String], value: V)(using
+/** What [[define]] expands to in the caller's code; only its checks can make `name` and `kind`. */
+def checkedDefine[V, A <: Str](
+    name: Checked[IdentMacro.VarName, String],
+    kind: Checked[TypeMacro.Kind[A], String],
+    value: V,
+)(using
     a: Assignable[V, A],
     b: Builder[Posix2017, Capability],
 ): Var[A] =
-  b.emit(Stmt.Assign(name.proven, b.scopeId, a.valueOf(value)))
+  b.emit(Stmt.Assign(name.proven, b.scopeId, a.valueOf(value), kind.proven == TypeMacro.NumberParam))
   new Var(name.proven, b.scopeId)
 
 /** Declares a variable with the exit status of the command before it: `name=$?`. With `set -e` a failed command ends the

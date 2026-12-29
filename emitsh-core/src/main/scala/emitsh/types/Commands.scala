@@ -161,8 +161,11 @@ final class Command[+A <: Str] private[emitsh] (
     new Command(node.copy(env = node.env :+ (name.proven -> word)))
 
 private[emitsh] object Command:
+  /** A command that emitsh chooses itself. */
+  def own[A <: Str](command: Ast.OwnCommand, args: WordArg*): Command[A] = of(command.word, args)
+
   def of[A <: Str](program: Ast.Word, args: Seq[WordArg]): Command[A] =
-    program.parts.headOption match
+    program.normal.headOption match
       case Some(Ast.WordPart.Lit(name)) if name.startsWith("%") =>
         throw IllegalArgumentException(
           s"\"$name\" cannot be the name of a command: Bash takes a name that starts with % for a job to bring to the " +
@@ -175,7 +178,7 @@ private object CommandEnv:
   import Ast.{ArithExpr, WordPart}
 
   def check(command: Ast.Pipeline.Cmd, name: String, value: Ast.Word): Unit =
-    if command.program == Ast.Word.lit("builtin") then
+    if Ast.Invocation.of(command).viaBuiltin then
       throw IllegalArgumentException(
         s"\"$name\" cannot be set for `builtin`: in bash --posix, the sh of macOS, the script would keep the value. Call " +
           "the command without `builtin`."
@@ -194,9 +197,9 @@ private object CommandEnv:
     */
   def checkRedirect(command: Ast.Pipeline & Ast.Redirectable, redirect: Redirect): Unit =
     val names = command match
-      case cmd: Ast.Pipeline.Cmd                                   => cmd.env.map(_._1).toSet
-      case read: Ast.Pipeline.ReadInto if !read.rawMode            => Set("IFS")
-      case _: Ast.Pipeline.ReadInto | _: Ast.Pipeline.CallExternFn => Set.empty
+      case cmd: Ast.Pipeline.Cmd                                                            => cmd.env.map(_._1).toSet
+      case read: Ast.Pipeline.ReadInto if !read.rawMode                                     => Set("IFS")
+      case _: Ast.Pipeline.ReadInto | _: Ast.Pipeline.CallFn | _: Ast.Pipeline.CallExternFn => Set.empty
     if names.nonEmpty then
       val (place, isHereDoc) = redirect match
         case Redirect.HereDoc(_, _, _) => ("the here-document", true)

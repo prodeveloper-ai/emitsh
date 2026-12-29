@@ -9,17 +9,20 @@ import emitsh.types.Pattern
 
 /** Stage 4: writes a script as shell text. It decides nothing: every construct has one form. */
 private[emitsh] object Render:
-  private[compiler] def apply(script: LinkedScript, config: CompileConfig): String =
-    val renderer = new Render(config.indentWidth, config.protectiveOptions.errexit)
-    val header   = List(script.targetId.shebang) ++ portability(script, config) ++ options(script, config)
-    val body     = renderer.statements(script.main)
-    (header ++ (if body.isEmpty then Nil else "" :: body)).map(_ + "\n").mkString
+  private[compiler] def apply(unit: LinkedScript, code: Hygienic, config: CompileConfig): String =
+    val renderer  = new Render(config.indentWidth)
+    val shebang   = Option.when(!unit.isLibrary)(unit.targetId.shebang)
+    val options   = if unit.isLibrary then None else shellOptions(unit, config)
+    val header    = shebang.toList ++ portability(unit, config) ++ options
+    val functions = code.functions.map(f => renderer.function(f.fn.name, f.body))
+    val main      = renderer.script(code.main, config.protectiveOptions.errexit)
+    (header :: functions ::: List(main)).filter(_.nonEmpty).map(_.map(_ + "\n").mkString).mkString("\n")
 
   private def portability(script: LinkedScript, config: CompileConfig): Option[String] =
     val caps = if script.caps.ids.isEmpty then "" else script.caps.ids.mkString(" caps=", ",", "")
     Option.when(config.emitPortabilityHeader)(s"${Product.headerPrefix}target=${script.targetId.headerId}$caps")
 
-  private def options(script: LinkedScript, config: CompileConfig): Option[String] =
+  private def shellOptions(script: LinkedScript, config: CompileConfig): Option[String] =
     val chosen   = config.protectiveOptions
     val pipefail = chosen.hasPipefail(script.targetId)
     val letters  = (if chosen.errexit then "e" else "") + (if chosen.nounset then "u" else "") +
@@ -39,15 +42,15 @@ private[emitsh] object Render:
     if text.contains('=') || IdentMacro.ReservedWords(text) then singleQuoted(text) else literal(text)
 
   /** What stands between `<<EOF` and `EOF`, with a newline at its end unless it is empty. */
-  def hereDocText(body: Either[String, Word]): String = new Render(0, false).hereDocText(body)
+  def hereDocText(body: Either[String, Word]): String = new Render(0).hereDocText(body)
 
   /** Commands as the script has them, for a message. The texts of their here-documents are left out. */
-  def commandText(commands: Pipeline): String = new Render(0, false).pipeline(commands)
+  def commandText(commands: Pipeline): String = new Render(0).pipeline(commands)
 
   /** With these, the script would keep the variable of `NAME=value command` in dash, BusyBox or `bash --posix`:
     * POSIX has it so for its special builtins, BusyBox adds `source`, and dash and BusyBox add `local`.
     */
-  private val KeepsEnv = IdentMacro.SpecialBuiltins ++ Set(":", ".", "source", "local")
+  private val KeepsEnv = IdentMacro.SpecialBuiltins ++ Set(OwnCommand.Nothing.text, ".", "source", "local")
 
   /** The part of a list that stands first, and the others with the operator before each. A loop, because a list
     * that a program made can have thousands of commands.
@@ -58,16 +61,38 @@ private[emitsh] object Render:
     case AndOr.And(left, right) => chain(left, ("&&", right) :: rest)
     case AndOr.Or(left, right)  => chain(left, ("||", right) :: rest)
 
-private final class Render(indentWidth: Int, errexit: Boolean):
+/** Where a statement stands, which decides what has to be written after it for a failure not to be passed over.
+  *
+  * In the script itself `set -e` sees to that. In a function it cannot: the shell ignores it wherever the call is asked for its
+  * status, as in `if f; then` or `f || exit 1`, and in Bash in `x=$(f)`, and a library does not know the options of its caller. So a
+  * statement of a function that can fail is followed by `|| return`.
+  *
+  * @param leave the command that ends the function, or the subshell in it, with the status of the statement before
+  * @param isLast whether the function or subshell ends after the statement anyway, with its status
+  * @param errexit whether the script has `set -e`
+  */
+private final case class Place(leave: Option[OwnCommand], isLast: Boolean, errexit: Boolean):
+  def before: Place   = copy(isLast = false)
+  def guard: String   = leave.filterNot(_ => isLast).fold("")(command => s" || ${command.text}")
+  def subshell: Place = if leave.isEmpty then this else Place(Some(OwnCommand.Exit), isLast = true, errexit)
+
+private final class Render(indentWidth: Int):
   import Render.*
 
   /** The here-documents of the line that is being written. They follow it, in the order of their `<<`. */
   private val hereDocs = ListBuffer.empty[String]
 
+  def script(main: List[Stmt], errexit: Boolean): List[String] = statements(main, Place(None, isLast = false, errexit))
+
+  def function(name: String, body: List[Stmt]): List[String] =
+    s"$name() {" :: block(body, Place(Some(OwnCommand.Return), isLast = true, errexit = false)) ::: List("}")
+
   /** One entry for each statement line. A quoted text can hold newlines of its own, and so does a here-document, and both must
     * stay as they are, so an entry is indented at its start only.
     */
-  def statements(stmts: List[Stmt]): List[String] = stmts.flatMap(statement)
+  private def statements(stmts: List[Stmt], at: Place): List[String] = stmts match
+    case Nil => Nil
+    case _   => stmts.init.flatMap(statement(_, at.before)) ::: statement(stmts.last, at)
 
   /** A whole line, followed by the here-documents that it opens. */
   private def line(text: => String): String =
@@ -84,81 +109,109 @@ private final class Render(indentWidth: Int, errexit: Boolean):
     hereDocs ++= around
     (written, docs)
 
-  private def statement(stmt: Stmt): List[String] = stmt match
-    case Stmt.Assign(name, _, value)            => assign(name, value)
-    case Stmt.Reassign(name, _, value)          => assign(name, value)
+  private def statement(stmt: Stmt, at: Place): List[String] = stmt match
+    case Stmt.Assign(name, _, value, _)         => assign(name, value, at)
+    case Stmt.Reassign(name, _, value)          => assign(name, value, at)
     case Stmt.If(branches, elseBody, redirects) =>
       val conditions = branches.zipWithIndex.flatMap: (branch, i) =>
-        line(s"${if i == 0 then "if" else "elif"} ${cond(branch._1)}; then") :: block(branch._2)
-      conditions ::: (if elseBody.isEmpty then Nil else "else" :: block(elseBody)) ::: List(closing("fi", redirects))
+        line(s"${if i == 0 then "if" else "elif"} ${cond(branch._1)}; then") :: block(branch._2, at)
+      conditions ::: (if elseBody.isEmpty then Nil else "else" :: block(elseBody, at)) :::
+        List(closing("fi", redirects, at))
     case Stmt.While(condition, body, redirects) =>
-      line(s"while ${cond(condition)}; do") :: block(body) ::: List(closing("done", redirects))
+      line(s"while ${cond(condition)}; do") :: block(body, at.before) ::: List(closing("done", redirects, at))
     case Stmt.Until(condition, body, redirects) =>
-      line(s"until ${cond(condition)}; do") :: block(body) ::: List(closing("done", redirects))
-    case Stmt.ForIn(name, _, items, body, redirects) =>
-      line(s"for $name in${items.map(i => s" ${item(i)}").mkString}; do") :: block(body) :::
-        List(closing("done", redirects))
+      line(s"until ${cond(condition)}; do") :: block(body, at.before) ::: List(closing("done", redirects, at))
+    case Stmt.ForIn(name, _, items, body, redirects, _) =>
+      line(s"for $name in${items.map(i => s" ${item(i)}").mkString}; do") :: block(body, at.before) :::
+        List(closing("done", redirects, at))
     case Stmt.Match(value, branches, redirects) =>
-      val arms = branches.flatMap((patterns, body) => arm(patterns.map(pattern).mkString("", "|", ")"), body, None))
-      line(s"case ${argument(value)} in") :: arms.map(indent) ::: List(closing("esac", redirects))
-    case Stmt.Group(body, redirects)    => "{" :: block(body) ::: List(closing("}", redirects))
+      val arms = branches.flatMap((patterns, body) => arm(patterns.map(pattern).mkString("", "|", ")"), body, None, at))
+      line(s"case ${argument(value)} in") :: arms.map(indent) ::: List(closing("esac", redirects, at))
+    case Stmt.Group(body, redirects)    => "{" :: block(body, at) ::: List(closing("}", redirects, at))
     case Stmt.Subshell(body, redirects) =>
+      val end = line(")" + redirections(redirects) + at.guard)
       // Bash 3.2 goes on after a subshell that fails, also under set -e. With `|| exit` after the parenthesis, no shell would stop
       // at a failure inside it.
-      "(" :: block(body) ::: closing(")", redirects) :: (if errexit then List("(exit \"$?\") || exit") else Nil)
+      val check = if at.errexit then
+        List(s"(${OwnCommand.Exit.text} \"$$?\") || ${OwnCommand.Exit.text}")
+      else Nil
+      "(" :: block(body, at.subshell) ::: end :: check
     case Stmt.Background(commands, pid, _) => List(line(s"${andOr(commands)} &"), s"$pid=$$!")
     // The status of `wait` with several jobs is that of the last one.
-    case Stmt.Wait(pids) => pids.map(pid => line(s"wait ${argument(pid)}"))
-    case single: OneLine => List(line(oneLine(single)))
+    case Stmt.Wait(pids) =>
+      pids.zipWithIndex.map((pid, i) =>
+        line(s"${OwnCommand.Wait.text} ${argument(pid)}${(if i < pids.size - 1 then at.before else at).guard}")
+      )
+    case single: OneLine => List(line(oneLine(single, at)))
 
   /** The statements that are one line, whatever is in them. */
   private type OneLine = Stmt.Run | Stmt.SaveLastStatus | Stmt.ExportVar | Stmt.UnsetEnv | Stmt.Shift |
     Stmt.SetPositional | Stmt.ExecRedirects | Stmt.Break | Stmt.Continue | Stmt.Exit | Stmt.Return
 
-  private def oneLine(stmt: OneLine): String = stmt match
-    case Stmt.Run(commands)              => andOr(commands)
+  private def oneLine(stmt: OneLine, at: Place): String = stmt match
+    case Stmt.Run(commands)              => andOr(commands) + (if surelySucceeds(commands) then "" else at.guard)
     case Stmt.SaveLastStatus(name, _, _) => s"$name=$$?"
-    case Stmt.ExportVar(name, _)         => s"export $name"
+    case Stmt.ExportVar(name, _)         => own(OwnCommand.Export, name)
     // Without -v a shell may remove a function of this name.
-    case Stmt.UnsetEnv(name)           => s"unset -v $name"
-    case Stmt.Shift(count)             => ("shift" :: count.map(argument).toList).mkString(" ")
-    case Stmt.SetPositional(args)      => ("set" :: "--" :: args.map(item)).mkString(" ")
-    case Stmt.ExecRedirects(redirects) => s"exec${redirections(redirects)}"
-    case Stmt.Break(levels)            => s"break${levels.fold("")(n => s" $n")}"
-    case Stmt.Continue(levels)         => s"continue${levels.fold("")(n => s" $n")}"
-    case Stmt.Exit(code)               => s"exit ${status(code)}"
-    case Stmt.Return(code)             => s"return ${status(code)}"
+    case Stmt.UnsetEnv(name)           => own(OwnCommand.Unset, "-v", name)
+    case Stmt.Shift(count)             => own(OwnCommand.Shift, count.map(argument).toList*) + at.guard
+    case Stmt.SetPositional(args)      => own(OwnCommand.Set, "--" :: args.map(item)*)
+    case Stmt.ExecRedirects(redirects) => own(OwnCommand.Exec) + redirections(redirects) + at.guard
+    case Stmt.Break(levels)            => own(OwnCommand.Break, levels.map(_.toString).toList*)
+    case Stmt.Continue(levels)         => own(OwnCommand.Continue, levels.map(_.toString).toList*)
+    case Stmt.Exit(code)               => own(OwnCommand.Exit, status(code))
+    case Stmt.Return(code)             => own(OwnCommand.Return, status(code))
+
+  private def own(command: OwnCommand, args: String*): String = (command.text +: args).mkString(" ")
+
+  /** Whether a list ends with `true` or `:` at the latest, as `a || true` does. */
+  private def surelySucceeds(commands: AndOr): Boolean = commands match
+    case AndOr.Single(Pipeline.Cmd(Nil, program, Nil, Nil)) =>
+      program == OwnCommand.True.word || program == OwnCommand.Nothing.word
+    case AndOr.Single(_)        => false
+    case AndOr.Or(_, right)     => surelySucceeds(right)
+    case AndOr.And(left, right) => surelySucceeds(right) && surelySucceeds(left)
 
   private def status(code: Either[Int, Word]): String = code.fold(_.toString, argument)
 
   /** The word that ends a compound statement, with the redirections of all of it. */
-  private def closing(word: String, redirects: List[Redirect]): String = line(word + redirections(redirects))
+  private def closing(word: String, redirects: List[Redirect], at: Place): String =
+    // Without a redirection nothing can fail here that has not ended the function inside.
+    line(word + redirections(redirects) + (if redirects.isEmpty then "" else at.guard))
 
   /** A branch of `case`. `last` is a line after the statements. One simple command stays on the line of the pattern. */
-  private def arm(pattern: String, stmts: List[Stmt], last: Option[String]): List[String] =
-    (stmts.map(simple), last) match
+  private def arm(pattern: String, stmts: List[Stmt], last: Option[String], at: Place): List[String] =
+    (stmts.map(simple(_, at)), last) match
       case (Nil, Some(assignment))    => List(s"$pattern $assignment ;;")
       case (List(Some(single)), None) => List(line(s"$pattern ${single()} ;;"))
-      case (Nil, None)                => List(s"$pattern : ;;")
-      case _                          => pattern :: (statements(stmts) ::: last.toList ::: List(";;")).map(indent)
+      case (Nil, None)                => List(s"$pattern ${OwnCommand.Nothing.text} ;;")
+      case _                          => pattern ::
+          (statements(stmts, if last.isEmpty then at else at.before) ::: last.toList ::: List(";;")).map(indent)
 
   /** The text of a statement that is one simple command, so that it can follow `||` without braces. */
-  private def simple(stmt: Stmt): Option[() => String] = stmt match
+  private def simple(stmt: Stmt, at: Place): Option[() => String] = stmt match
     case Stmt.Run(commands) if !commands.isInstanceOf[AndOr.Single] => None
-    case single: OneLine                                            => Some(() => oneLine(single))
-    case Stmt.Assign(name, _, AssignRhs.WordRhs(word, Nil))         => Some(() => assignment(name, word))
-    case Stmt.Reassign(name, _, AssignRhs.WordRhs(word, Nil))       => Some(() => assignment(name, word))
-    case _                                                          => None
+    case single: OneLine                                            => Some(() => oneLine(single, at))
+    case Stmt.Assign(name, _, AssignRhs.WordRhs(word, Nil), _)      =>
+      Some(() => assignment(name, word) + captureGuard(word, at))
+    case Stmt.Reassign(name, _, AssignRhs.WordRhs(word, Nil)) =>
+      Some(() => assignment(name, word) + captureGuard(word, at))
+    case _ => None
 
-  private def assign(name: String, value: AssignRhs): List[String] = value match
-    case AssignRhs.WordRhs(word, orElse)                => fallback(name, word, orElse)
+  /** An assignment has the status of the last capture in it. */
+  private def captureGuard(value: Word, at: Place): String = if hasCapture(value) then at.guard else ""
+
+  private def hasCapture(value: Word): Boolean =
+    Tree.all(List(value)).exists { case WordPart.Capture(_, _) => true; case _ => false }
+
+  private def assign(name: String, value: AssignRhs, at: Place): List[String] = value match
+    case AssignRhs.WordRhs(word, orElse)                => fallback(name, word, orElse, at)
     case AssignRhs.ParseNumRhs(source, trim, onInvalid) =>
-      read(name, source) :: trimmed(name, trim) ::: check(name, onInvalid)
+      read(name, source) :: trimmed(name, trim) ::: check(name, onInvalid, at)
 
   /** A capture that fails must not leave what it printed: `12` before an error is no answer. */
   private def read(name: String, source: Word): String = line:
-    val captures = Tree.all(List(source)).exists { case WordPart.Capture(_, _) => true; case _ => false }
-    assignment(name, source) + (if captures then s" || $name=''" else "")
+    assignment(name, source) + (if hasCapture(source) then s" || $name=''" else "")
 
   /** Drops the longest run of blanks at the start, and then at the end. */
   private def trimmed(name: String, trim: Boolean): List[String] =
@@ -166,31 +219,32 @@ private final class Render(indentWidth: Int, errexit: Boolean):
     else Nil
 
   /** The digits are listed, because `[!0-9]` lets digits of other scripts through where Bash 5 sorts by the locale. */
-  private def check(name: String, onInvalid: NumFallback): List[String] =
+  private def check(name: String, onInvalid: NumFallback, at: Place): List[String] =
     val pattern = "''|*[!0123456789]*|0?*)"
     val arms    = onInvalid match
-      case NumFallback.Abort(body)             => arm(pattern, body, None)
-      case NumFallback.Default(prelude, value) => arm(pattern, prelude, Some(assignment(name, value)))
+      case NumFallback.Abort(body)             => arm(pattern, body, None, at)
+      case NumFallback.Default(prelude, value) => arm(pattern, prelude, Some(assignment(name, value)), at)
     s"case \"$${$name#-}\" in" :: arms.map(indent) ::: List("esac")
 
   /** `name=$(...) || fallback`. The shell gives `&&` and `||` the same precedence, so only a single command can
     * follow without braces: in `x=$(a) || b && c`, c would also run when a succeeds.
     */
-  private def fallback(name: String, word: Word, stmts: List[Stmt]): List[String] = stmts.map(simple) match
-    case Nil                => List(line(assignment(name, word)))
-    case List(Some(single)) => List(line(s"${assignment(name, word)} || ${single()}"))
-    case _                  => line(s"${assignment(name, word)} || {") :: block(stmts) ::: List("}")
+  private def fallback(name: String, word: Word, stmts: List[Stmt], at: Place): List[String] =
+    stmts.map(simple(_, at)) match
+      case Nil                => List(line(assignment(name, word) + captureGuard(word, at)))
+      case List(Some(single)) => List(line(s"${assignment(name, word)} || ${single()}"))
+      case _                  => line(s"${assignment(name, word)} || {") :: block(stmts, at) ::: List("}")
 
   /** An empty block is a syntax error in every shell. */
-  private def block(stmts: List[Stmt]): List[String] =
-    (if stmts.isEmpty then List(":") else statements(stmts)).map(indent)
+  private def block(stmts: List[Stmt], at: Place): List[String] =
+    (if stmts.isEmpty then List(OwnCommand.Nothing.text) else statements(stmts, at)).map(indent)
 
   private def indent(entry: String): String = " " * indentWidth + entry
 
   /** The shell neither splits the value of an assignment nor expands `*` in it, so a single expansion needs no
     * quotes: `dir=$(pwd -P)`.
     */
-  private def assignment(name: String, value: Word): String = normal(value) match
+  private def assignment(name: String, value: Word): String = value.normal match
     case List(part) if !part.isInstanceOf[WordPart.Lit] => s"$name=${expansion(part, None)}"
     case _                                              => s"$name=${argument(value)}"
 
@@ -214,10 +268,11 @@ private final class Render(indentWidth: Int, errexit: Boolean):
     case Cond.Not(inner: Cond.Not)    => s"! { ${cond(inner)}; }"
     case Cond.Not(inner)              => s"! ${grouped(inner)}"
     case Cond.Succeeds(commands)      => andOr(commands)
-    case Cond.FileTest(flag, path)    => s"[ $flag ${argument(path)} ]"
-    case Cond.StrTest(flag, word)     => s"[ $flag ${argument(word)} ]"
-    case Cond.StrCmp(left, eq, right) => s"[ ${argument(left)} ${if eq then "=" else "!="} ${argument(right)} ]"
-    case Cond.NumCmp(left, op, right) => s"[ ${argument(left)} ${op.flag} ${argument(right)} ]"
+    case Cond.FileTest(flag, path)    => s"${OwnCommand.Test.text} $flag ${argument(path)} ]"
+    case Cond.StrTest(flag, word)     => s"${OwnCommand.Test.text} $flag ${argument(word)} ]"
+    case Cond.StrCmp(left, eq, right) =>
+      s"${OwnCommand.Test.text} ${argument(left)} ${if eq then "=" else "!="} ${argument(right)} ]"
+    case Cond.NumCmp(left, op, right) => s"${OwnCommand.Test.text} ${argument(left)} ${op.flag} ${argument(right)} ]"
 
   private def grouped(condition: Cond): String = condition match
     case Cond.And(_, _) | Cond.Or(_, _)                  => s"{ ${cond(condition)}; }"
@@ -227,23 +282,24 @@ private final class Render(indentWidth: Int, errexit: Boolean):
   def pipeline(p: Pipeline): String = p match
     case Pipeline.Pipe(left, right)                  => s"${pipeline(left)} | ${pipeline(right)}"
     case Pipeline.Cmd(env, program, args, redirects) =>
-      val name = normal(program) match
+      val name = program.normal match
         case Nil                      => literal("")
         case List(WordPart.Lit(text)) => commandName(text)
         // All of it in quotes: in a="$x" the bare start would make it an assignment.
         case parts => doubleQuoted(parts)
       // `[` and `]` stand for themselves around a test.
-      val words = if program == Word.lit("[") && args.lastOption.contains(ArgItem.Single(Word.lit("]"))) then
-        "[" :: args.init.map(item) ::: List("]")
+      val words = if program == OwnCommand.Test.word && args.lastOption.contains(ArgItem.Single(Word.lit("]"))) then
+        OwnCommand.Test.text :: args.init.map(item) ::: List("]")
       else name :: args.map(item)
-      val plain = if env.nonEmpty && keepsEnv(program) then "command" :: words else words
+      val plain = if env.nonEmpty && keepsEnv(program) then OwnCommand.Command.text :: words else words
       command(env.map(assignment) ::: plain, redirects)
+    case Pipeline.CallFn(fn, args, redirects)                           => command(fn.name :: args.map(item), redirects)
     case Pipeline.CallExternFn(name, args, redirects)                   => command(name :: args.map(item), redirects)
     case Pipeline.ReadInto(target, _, rawMode, nulDelimited, redirects) =>
-      val read = if rawMode then List("read") else List("IFS=", "read", "-r")
+      val read = if rawMode then List(OwnCommand.Read.text) else List("IFS=", OwnCommand.Read.text, "-r")
       command(read ::: (if nulDelimited then List("-d", "''") else Nil) ::: List(target), redirects)
 
-  private def keepsEnv(program: Word): Boolean = normal(program) match
+  private def keepsEnv(program: Word): Boolean = program.normal match
     case List(WordPart.Lit(text)) => KeepsEnv(text)
     case _                        => false
 
@@ -280,17 +336,10 @@ private final class Render(indentWidth: Int, errexit: Boolean):
 
   // Words ---------------------------------------------------------------------------------------------------
 
-  /** The parts without empty texts, and with neighbouring texts joined. */
-  private def normal(word: Word): List[WordPart] =
-    word.parts.foldRight(List.empty[WordPart]):
-      case (WordPart.Lit(""), rest)                   => rest
-      case (WordPart.Lit(a), WordPart.Lit(b) :: rest) => WordPart.Lit(a + b) :: rest
-      case (part, rest)                               => part :: rest
-
   /** A word that the shell neither splits nor expands as a pattern. A plain start stays outside the quotes, as
     * people write it: `--add-dir="$dir/sub"`.
     */
-  private def argument(word: Word): String = normal(word) match
+  private def argument(word: Word): String = word.normal match
     case Nil                                                 => literal("")
     case List(WordPart.Lit(text))                            => literal(text)
     case WordPart.Lit(start) :: rest if Inert.matches(start) => start + doubleQuoted(rest)
@@ -310,11 +359,11 @@ private final class Render(indentWidth: Int, errexit: Boolean):
 
   /** A double quote means itself in a here-document, and a backslash before it would stay. */
   def hereDocText(body: Either[String, Word]): String =
-    val text    = body.fold(identity, word => expansions(normal(word), "\\$`").mkString)
+    val text    = body.fold(identity, word => expansions(word.normal, "\\$`").mkString)
     val isEnded = body match
       case Left(plain) => plain.isEmpty || plain.endsWith("\n")
       case Right(word) =>
-        normal(word).lastOption match
+        word.normal.lastOption match
           case Some(WordPart.Lit(last)) => last.endsWith("\n")
           case Some(_)                  => false
           case None                     => true
@@ -322,13 +371,14 @@ private final class Render(indentWidth: Int, errexit: Boolean):
 
   /** One part as it stands inside double quotes. `next` is the character after it, when it is a literal one. */
   private def expansion(part: WordPart, next: Option[Char]): String = part match
+    case WordPart.FnName(fn)              => fn.name
     case WordPart.Lit(text)               => literal(text)
     case WordPart.VarRef(name, _)         => if next.exists(extendsName) then s"$${$name}" else s"$$$name"
-    case WordPart.SpecialParam(symbol)    => special(symbol, next)
+    case WordPart.SpecialParam(symbol, _) => special(symbol, next)
     case WordPart.ParamExpand(target, op) =>
       val name = target match
-        case WordPart.VarRef(name, _) => name
-        case index: Int               => index.toString
+        case WordPart.VarRef(name, _)       => name
+        case WordPart.SpecialParam(name, _) => name
       s"$${${parameter(name, op)}}"
     // A here-document ends with a line of its own, so the parenthesis goes to the next one.
     case WordPart.Capture(commands, _) =>
@@ -355,7 +405,7 @@ private final class Render(indentWidth: Int, errexit: Boolean):
     * outer ones, so to that search an inner text has no quotes, and what is between two inner texts has.
     */
   private def operand(word: Word): String =
-    val parts = normal(word)
+    val parts = word.normal
     val plain = parts.forall { case WordPart.Lit(text) => Inert.matches(text); case _ => true }
     if plain then expansions(parts, "").mkString
     else
@@ -409,9 +459,9 @@ private final class Render(indentWidth: Int, errexit: Boolean):
     case ArithExpr.BinOp(left, op, right) => s"${arithmeticOperand(left)} $op ${arithmeticOperand(right)}"
     case ArithExpr.Lit(value)             => value
     // By its name the value counts as one operand, also when it is negative.
-    case ArithExpr.VarRef(name, _)      => name
-    case ArithExpr.SpecialParam(symbol) => special(symbol, None)
-    case ArithExpr.Expand(part)         => expansion(part, None)
+    case ArithExpr.VarRef(name, _)         => name
+    case ArithExpr.SpecialParam(symbol, _) => special(symbol, None)
+    case ArithExpr.Expand(part)            => expansion(part, None)
 
   private def arithmeticOperand(expr: ArithExpr): String = expr match
     case ArithExpr.BinOp(_, _, _) => s"(${arithmetic(expr)})"

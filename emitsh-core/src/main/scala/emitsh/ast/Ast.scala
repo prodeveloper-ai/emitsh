@@ -19,7 +19,9 @@ private[emitsh] enum ArithExpr:
 
   /** Always a variable of the script: what comes from outside is no number until parseNum has checked it. */
   case VarRef(name: String, ownerScopeId: ScopeId)
-  case SpecialParam(symbol: String)
+
+  /** `ownerScopeId` is the function that `$1` is a parameter of. */
+  case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId])
 
   /** `${#v}`, `${n:-0}`: an expansion that gives a number. */
   case Expand(part: WordPart.ParamExpand)
@@ -51,18 +53,38 @@ private[emitsh] enum WordPart:
   /** `ownerScopeId` is None for an environment variable, which no scope of the script declares. */
   case VarRef(name: String, ownerScopeId: Option[ScopeId])
 
-  /** `$1`, `$#`, `$$` and the like, without the dollar sign. */
-  case SpecialParam(symbol: String)
+  /** `$1`, `$#`, `$$` and the like, without the dollar sign. `ownerScopeId` is the function whose typed parameter this is, and
+    * None for what `arg(1)` and `argCount` mean: the arguments of whatever the shell is running.
+    */
+  case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId])
 
-  /** `target` is a variable, or the number of an argument. */
-  case ParamExpand(target: WordPart.VarRef | Int, op: ParamOp)
+  /** `target` is a variable or an argument. */
+  case ParamExpand(target: WordPart.VarRef | WordPart.SpecialParam, op: ParamOp)
 
   /** `$(...)`. `anyPipe` says that the author accepts that the shell may not report a command that fails in a pipe. */
   case Capture(andOr: AndOr, anyPipe: Boolean)
   case Arith(expr: ArithExpr)
 
+  /** The name of a function as a text, for a command that will call it. The script holds the function, as if it called it itself. */
+  case FnName(fn: FnDef)
+
 /** One shell word: it reaches a command as one argument, whatever it holds. */
-private[emitsh] final case class Word(parts: List[WordPart])
+private[emitsh] final case class Word(parts: List[WordPart]):
+  /** The parts without empty texts, and with neighbouring texts joined: what the shell will see of them. */
+  def normal: List[WordPart] = parts.foldRight(List.empty[WordPart]):
+    case (WordPart.FnName(fn), rest) => joined(fn.name, rest)
+    case (WordPart.Lit(text), rest)  => joined(text, rest)
+    case (part, rest)                => part :: rest
+
+  private def joined(text: String, rest: List[WordPart]): List[WordPart] = rest match
+    case WordPart.Lit(next) :: more => WordPart.Lit(text + next) :: more
+    case _                          => if text.isEmpty then rest else WordPart.Lit(text) :: rest
+
+  /** The whole word, if it is written in the script. */
+  def literal: Option[String] = normal match
+    case Nil                      => Some("")
+    case List(WordPart.Lit(text)) => Some(text)
+    case _                        => None
 
 private[emitsh] object Word:
   def apply(part: WordPart): Word = Word(List(part))
@@ -93,6 +115,11 @@ private[emitsh] enum ArgItem:
   /** Every positional argument, each kept as one word. */
   case AllPositional
 
+  /** The whole argument, if it is written in the script. */
+  def literal: Option[String] = this match
+    case Single(word)  => word.literal
+    case AllPositional => None
+
 private[emitsh] enum Fd:
   case Stdin, Stdout, Stderr
   case Custom(num: Int)
@@ -119,6 +146,7 @@ private[emitsh] sealed trait Redirectable:
   def redirected(next: Redirect): Pipeline & Redirectable = this match
     case c: Pipeline.Cmd          => c.copy(redirects = redirects :+ next)
     case c: Pipeline.ReadInto     => c.copy(redirects = redirects :+ next)
+    case c: Pipeline.CallFn       => c.copy(redirects = redirects :+ next)
     case c: Pipeline.CallExternFn => c.copy(redirects = redirects :+ next)
 
 private[emitsh] enum Pipeline:
@@ -131,6 +159,9 @@ private[emitsh] enum Pipeline:
       nulDelimited: Boolean,
       redirects: List[Redirect],
   ) extends Pipeline, Redirectable
+
+  /** Its body is no part of the call: whoever walks the tree reaches it through `fn`, and a recursive one only once. */
+  case CallFn(fn: FnDef, args: List[ArgItem], redirects: List[Redirect]) extends Pipeline, Redirectable
   case CallExternFn(name: String, args: List[ArgItem], redirects: List[Redirect]) extends Pipeline, Redirectable
   case Pipe(left: Pipeline, right: Pipeline)
 
@@ -180,8 +211,8 @@ private[emitsh] enum NumFallback:
 private[emitsh] enum Stmt:
   case Run(andOr: AndOr)
 
-  /** The first value of a variable, which it declares. */
-  case Assign(name: String, scopeId: ScopeId, value: AssignRhs)
+  /** The first value of a variable, which it declares. `isNumber` says whether it is a `Var[Num]`, which Scala forgets. */
+  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isNumber: Boolean)
 
   /** A new value for a variable; `ownerScopeId` is the scope that declared it. */
   case Reassign(name: String, ownerScopeId: Option[ScopeId], value: AssignRhs)
@@ -198,8 +229,15 @@ private[emitsh] enum Stmt:
   case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
   case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
 
-  /** The variable belongs to the scope of the body. */
-  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect])
+  /** The variable belongs to the scope of the body, and `isNumber` is that of [[Assign]]. */
+  case ForIn(
+      varName: String,
+      scopeId: ScopeId,
+      items: List[ArgItem],
+      body: List[Stmt],
+      redirects: List[Redirect],
+      isNumber: Boolean,
+  )
   case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
   case Subshell(body: List[Stmt], redirects: List[Redirect])
   case Group(body: List[Stmt], redirects: List[Redirect])

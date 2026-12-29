@@ -1,8 +1,10 @@
 package emitsh.macros
 
 import scala.quoted.*
+import scala.util.boundary
 import emitsh.Product
-import emitsh.target.{Capability, Mktemp}
+import emitsh.dsl.ShFn
+import emitsh.target.{Capability, Mktemp, ShellTarget}
 import emitsh.types.{Num, Path, Silent, Str}
 
 /** Checks of a type argument while the caller's code compiles. */
@@ -64,6 +66,69 @@ object TypeMacro:
         s"${call.valueOrAbort}[${name[A]}] is refused: Silent is said of a command that prints nothing. $advice."
       )
     Checked.certify(call)
+
+  /** The rule that a parameter of a function has one known type. The value says whether it is a number. */
+  sealed trait Param[A <: Str]
+
+  /** Checks the type of the parameter `call`, such as `shFn1`. */
+  inline def checkParam[A <: Str](inline call: String): Checked[Param[A], String] = ${ param[A]('call) }
+
+  /** What [[checkParam]] gives for a number. */
+  private[emitsh] val NumberParam = "number"
+
+  def param[A <: Str: Type](call: Expr[String])(using Quotes): Expr[Checked[Param[A], String]] =
+    import quotes.reflect.*
+    def refuse(why: String): Nothing = report.errorAndAbort(
+      s"a parameter of type ${name[A]} in ${call.valueOrAbort} is refused: $why. Name one type for each parameter, such as Str, Path, " +
+        "Num or one of your own. A generic helper must be an `inline def`, so that the type is known here."
+    )
+    val meant = concrete(TypeRepr.of[A], refuse)
+    if meant <:< TypeRepr.of[Silent] then refuse("Silent is said of a command that prints nothing")
+    Checked.certify(Expr(if meant <:< TypeRepr.of[Num] then NumberParam else "text"))
+
+  /** The rule that says whether a variable is a number. */
+  sealed trait Kind[A <: Str]
+
+  /** Finds out whether a variable of type `A` holds a number. One whose type is not known here counts as a number, because it
+    * could be one.
+    */
+  inline def kindOf[A <: Str]: Checked[Kind[A], String] = ${ kind[A] }
+
+  def kind[A <: Str: Type](using Quotes): Expr[Checked[Kind[A], String]] =
+    import quotes.reflect.*
+    val isText = boundary[Boolean]:
+      !(concrete(TypeRepr.of[A], _ => boundary.break(false)) <:< TypeRepr.of[Num])
+    Checked.certify(Expr(if isText then "text" else NumberParam))
+
+  /** The rule that no function of a library takes a number. */
+  sealed trait LibraryExports
+
+  /** Checks the types of functions that other shell scripts will call. */
+  inline def checkLibraryExports[T <: ShellTarget, C <: Capability](
+      inline exports: Seq[ShFn[T, C, ?, ?]]
+  ): Checked[LibraryExports, Seq[ShFn[T, C, ?, ?]]] = ${ libraryExports[T, C]('exports) }
+
+  def libraryExports[T <: ShellTarget: Type, C <: Capability: Type](exports: Expr[Seq[ShFn[T, C, ?, ?]]])(using
+      Quotes
+  ): Expr[Checked[LibraryExports, Seq[ShFn[T, C, ?, ?]]]] =
+    import quotes.reflect.*
+    def takesNumber(tpe: TypeRepr): Boolean = tpe.dealias match
+      case AppliedType(_, args) => args.exists(takesNumber)
+      case single               => !(single =:= TypeRepr.of[Nothing]) && single <:< TypeRepr.of[Num]
+    exports match
+      // Functions that come in a list have no types here. Compiling the library checks them.
+      case Varargs(each) => each.foreach: fn =>
+          fn.asTerm.tpe.widen.baseType(TypeRepr.of[ShFn].typeSymbol) match
+            case AppliedType(_, List(_, _, args, _)) if takesNumber(args) =>
+              report.errorAndAbort(
+                "a library cannot export a function with a Num parameter: other shell scripts call it, nothing checks what they pass, and " +
+                  "Bash runs the commands in a text that it calculates with. Take a Str, and check it inside the function: " +
+                  "val n = define(\"n\", parseNum(text) orElse returnCode(2)).",
+                fn,
+              )
+            case _ => ()
+      case _ => ()
+    Checked.certify(exports)
 
   /** The class behind `A`, unless it is a number or not known. */
   private def claimed[A <: Str: Type](call: String, what: String, advice: String, number: String)(using

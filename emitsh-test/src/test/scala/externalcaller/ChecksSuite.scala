@@ -209,6 +209,23 @@ class ChecksSuite extends AnyFunSuite:
       val errors = HostAssert.assertFailsWith(posix(use(kept.get)), CrossScopeVarLeak)
       assert(errors.head.message.contains("\"n\" is not defined in this script"), place)
 
+  test("AR-4: a variable of a function has its long name in every place that can hold it"):
+    // exportVar refuses such a variable.
+    for (place, use) <- everyUse if place != "exportVar" do
+      withClue(place):
+        val f     = Target.Posix2017.shFnVarargs[Str]("f") { val n = define("zq", 1); use(n) }
+        val shell = HostAssert.assertCompiles(posix(sh(f())))
+        assert(shell.contains("_f_zq=1") && shell.split("zq", -1).length > 2, shell)
+        assert(!shell.replace("_f_zq", "").contains("zq"), shell)
+
+  test("ES007: a variable of the script is not used in any place in a function"):
+    var kept: Option[Var[Num]] = None
+    for (place, use) <- everyUse do
+      withClue(place):
+        val f      = Target.Posix2017.shFnVarargs[Str]("f")(use(kept.get))
+        val errors = HostAssert.assertFailsWith(posix { kept = Some(define("n", 1)); sh(f()) }, CrossScopeVarLeak)
+        assert(errors.head.context == "fn:f")
+
   test("every check looks into every block"):
     for (block, in) <- everyBody do
       withClue(block):
@@ -301,7 +318,7 @@ class ChecksSuite extends AnyFunSuite:
     stays("PATH=/bin")(define("PATH", "/bin"))
     stays("http_proxy=none")(define("http_proxy", "none"))
     stays("a=1") { val a = define("a", 1); exportVar(a) }
-    stays("a=1") { define("a", 1); sh(cmd("export", "a")) }
+    stays("a=1") { define("a", "1"); sh(cmd("readonly", "a")) }
     stays("a=1") { define("a", 1); sh(cmd("eval", outside)) }
     stays("a=1") { define("a", 1); sh(cmd(".", path("./lib.sh"))) }
     stays("a=1") { val a = define("a", 1); a := 2 }

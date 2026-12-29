@@ -475,13 +475,13 @@ are erased after typechecking) and stores explicit structural metadata for the
 package emitsh.ast
 
 // Fresh per Script, ShFn, and child block (if/while/for/subshell/group);
-// each FnDef records all ScopeIds created inside its body for Stage 2 hygiene.
+// the definitions in the body of an FnDef say which of them Stage 2 hygiene renames.
 final case class ScopeId(value: Long)
 
 enum ArithExpr:
   case Lit(value: String)
   case VarRef(name: String, ownerScopeId: ScopeId)            // Always a local Var[Num]; EnvVar[Num] is refused
-  case SpecialParam(symbol: String)                           // "#", "$", or ShFn Num param "1".."N"
+  case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId]) // "#", "$", or ShFn Num param "1".."N"
   case Expand(part: WordPart)                                 // (${#v}), (${#arr[@]}), (${arr[i]}), (${v:-0}), RawExpr
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
 
@@ -497,13 +497,14 @@ enum WordPart:
   case Lit(value: String)
   case AnsiC(rawEscaped: String)                              // Bash 3.2+ $'...' (FR-20)
   case VarRef(name: String, ownerScopeId: Option[ScopeId])    // Some = local Var, None = EnvVar
-  case SpecialParam(symbol: String)                           // "0", "1".., "#", "$"
-  case ParamExpand(target: VarRef | Int, op: ParamOp)         // FR-2/FR-4 (${v:-w}, ${1:-w}, ${#v})
+  case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId]) // "0", "1".., "#", "$"; Some = typed param of that ShFn
+  case ParamExpand(target: VarRef | SpecialParam, op: ParamOp) // FR-2/FR-4 (${v:-w}, ${1:-w}, ${#v})
   case ArrayElem(name: String, ownerScopeId: ScopeId, idx: Word) // Bash 3.2+ ${arr[i]}
   case ArrayLen(name: String, ownerScopeId: ScopeId)             // Bash 3.2+ ${#arr[@]}
   case BashSource0                                               // Bash 3.2+ ${BASH_SOURCE[0]}
   case Capture(andOr: AndOr, anyPipe: Boolean)                // $(...); anyPipe: the author accepts ES023
   case Arith(expr: ArithExpr)                                 // $((...))
+  case FnName(fn: FnDef)                                      // ShFn.name: a text that links the function
   case RawExpr(snippet: String)                               // IR-3 opt-out
 
 final case class Word(parts: List[WordPart])                  // Word.lit throws on a NUL and on half a surrogate pair
@@ -578,7 +579,7 @@ enum AssignRhs:
 
 enum Stmt:
   case Run(andOr: AndOr)
-  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isLocalDecl: Boolean)
+  case Assign(name: String, scopeId: ScopeId, value: AssignRhs, isNumber: Boolean, isLocalDecl: Boolean)
   case Reassign(name: String, ownerScopeId: Option[ScopeId], value: AssignRhs) // None = EnvVar
   case SaveLastStatus(name: String, scopeId: ScopeId, isDecl: Boolean, isLocalDecl: Boolean) // name=$? (FR-2)
   case ArrayDecl(name: String, scopeId: ScopeId, elems: List[ArgItem], isLocalDecl: Boolean)
@@ -589,7 +590,7 @@ enum Stmt:
   case If(branches: List[(Cond, List[Stmt])], elseBody: List[Stmt], redirects: List[Redirect])
   case While(cond: Cond, body: List[Stmt], redirects: List[Redirect])
   case Until(cond: Cond, body: List[Stmt], redirects: List[Redirect])
-  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isLocalDecl: Boolean = false)
+  case ForIn(varName: String, scopeId: ScopeId, items: List[ArgItem], body: List[Stmt], redirects: List[Redirect], isNumber: Boolean, isLocalDecl: Boolean = false)
   case Match(scrutinee: Word, branches: List[(List[CasePattern], List[Stmt])], redirects: List[Redirect])
   case Subshell(body: List[Stmt], redirects: List[Redirect])
   case Group(body: List[Stmt], redirects: List[Redirect])
@@ -622,13 +623,12 @@ final class FnDef private[emitsh] (
     val caps: CapSpec[?],
     val scopeId: ScopeId,
     val fixedArity: Int,          // Fixed params before variadic "$@" (AR-2)
-    val hasNumParam: Boolean,     // Whether a fixed param is a Num, refused on library export (AR-2)
-    build: () => (Set[String], Set[ScopeId], List[Stmt]),
+    val takesMore: Boolean,       // Whether any number of texts may follow them
+    val numParams: Set[Int],      // Which fixed params are a Num, refused on library export (AR-2)
+    build: () => List[Stmt],
 ):
-  private lazy val built = build()
-  def locals: Set[String] = built._1       // All Var / ArrayVar / ForIn / ReadInto locals
-  def scopeIds: Set[ScopeId] = built._2    // Root + child ScopeIds owned by this fn
-  def body: List[Stmt] = built._3
+  lazy val body: List[Stmt] = build()      // Its variables and scopes come from ast.Tree.definitions
+  def hasNumParam: Boolean = numParams.nonEmpty
   def capIds: Vector[String] = caps.ids
 
 // Public unit handles (private[emitsh] constructors) re-exported by package emitsh.
@@ -718,7 +718,7 @@ names automatically without duplicating targets:
 ```scala
 final class ShFn[-ReqT <: ShellTarget, -ReqC <: Capability, Args, +Out <: Str] private[emitsh] (
     private[emitsh] val fnDef: Ast.FnDef
-) // apply overloads require (using Builder[ReqT, ReqC]) and return Pipeline[Out]
+) // apply, an extension for each shape of Args, requires (using Builder[ReqT, ReqC]) and returns SingleCmd[Out]
 
 object git:
   given Namespace = Namespace("git") // Compile-time validated [A-Za-z_][A-Za-z0-9_]*
@@ -736,13 +736,29 @@ val resolveDir = Target.Posix2017.shFn1[Path, Path]("resolve_dir"): inputPath =>
   run(cd(dir) && pwd())
 ```
 
-- `Target[T, C].shFn0`..`shFn3` and `shFnVarargs` validate `Out` with
+- `Target[T, C].shFn0`..`shFn3`, `shFnVarargs`, `shFnVarargs1`, and
+  `shFnVarargs2` validate `Out` with
   `TypeMacro.checkClaimable[Out]` (refusing `Num`) and bind typed `$1..$N` (and
-  `allArgs: Spread[Str]`) inside a lazy `FnDef` (recording `hasNumParam` and
-  supporting `lazy val` recursion). Fixed `Num` parameters are allowed for
+  `allArgs: Spread[Str]`) inside a lazy `FnDef` (recording `numParams` and
+  supporting `lazy val` recursion). `Args` is `Unit`, a tuple of up to three
+  types, or `AndMore[Fixed]`, a top-level type, because Scala finds no `apply` for a
+  written type that names a member of the companion. Fixed `Num` parameters are allowed for
   `emitsh` callers and refused on `Target.library` export (`AR-2`). Variadic functions with `N > 0` fixed parameters bind `$1..$N` to
-  hygienic locals and emit `shift N` before the body so `allArgs` forwards only
+  hygienic locals (`_${fnName}_1`) and emit `shift N` before the body so `allArgs` forwards only
   the variadic tail (`AR-2`).
+- A body is evaluated when a unit that calls the function is compiled, and once.
+  A function is defined outside any other unit or body (`Outermost`), as a
+  script is.
+- A typed parameter is `$1`, so it knows its function, and Stage 3 refuses it
+  elsewhere (`CrossScopeVarLeak`). For the same reason `arg(i)` beyond the
+  parameters, `argCount`, and `allArgs` are refused in a function without them:
+  they would look like the arguments of the script. `shift`, `setArgs`, and
+  `cmd("shift")` are refused where they would move a typed parameter
+  (`InvalidControlFlow`), because any text could take the place of a `Num`.
+- `ShFn.name` is an `Expr[Str]` and no text of Scala, so a word that holds it brings
+  the function into the unit: `cmd("trap", cleanup.name, "EXIT")`. A function with a
+  `Num` parameter is refused there (`ExportedNumParam`), because the command could
+  call it with any text.
 - `Target[T, C].externShFn0..N` and `externShFnVarargs` (`IR-2`) validate `Out`
   with `TypeMacro.checkClaimable[Out]` (refusing `Num`) and construct a
   distinct `ExternShFn[-ReqT, -ReqC, Args, +Out]` backed by
@@ -917,7 +933,7 @@ macro having run. No consumer can therefore use a value and forget the check.
 | `IdentMacro.checkVarName[T]` | `define`, `defineArray`, `forEach`, `defineRead*`, `defineLastStatus` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects `PPID`, `UID`, `EUID`, `BASH_VERSINFO`, `BASHOPTS`, and `SHELLOPTS` on both `POSIX.1-2017` and `Bash 3.2+` (none are read-only in `dash`/`busybox`, five are read-only in `bash 3.2.57` including `--posix`, all six are read-only in `bash 5.2`, and `BASH_VERSION`/`SHLVL`/`IFS` remain writable across those shells; refusing all six protects `macOS sh`/`bash --posix` and Bash composition). Also rejects names the shell sets for its own use, on which a script's assignment cannot be relied: `_`, `OPTIND`, `PWD`, `OLDPWD`, `RANDOM`, `SRANDOM`, `SECONDS`, `LINENO`, `LINES`, `COLUMNS`, `EPOCHSECONDS`, `EPOCHREALTIME`, `HISTCMD`, `BASHPID`, `BASH_COMMAND`, `BASH_SUBSHELL`, `BASH_REMATCH`, `BASH_SOURCE`, `BASH_LINENO`, `BASH_ARGC`, `BASH_ARGV`, `FUNCNAME`, `GROUPS`, `DIRSTACK`, and `PIPESTATUS`. | `SR-5` |
 | `IdentMacro.checkEnvVarName` | `envVar` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`. Read-only shell variables stay readable. | `SR-4`, `SR-5` |
 | `IdentMacro.checkCommandEnvName` | `withEnv` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects only what `NAME=value cmd` cannot do in every shell of the targets: the six read-only names above, on which Bash fails, and `_`, `BASH_ARGC`, `BASH_ARGV`, `BASH_LINENO`, `BASH_SOURCE`, `FUNCNAME`, and `GROUPS`, whose value Bash does not pass to the command. `PWD`, `IFS`, `RANDOM`, and the like are legal, because the value is for the command and not for the script. | `SR-5`, `FR-6` |
-| `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`, and `coproc`, reserved since Bash 4.0), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), Bash declaration builtins (`local`, `declare`, `typeset`), and `source`, which `bash --posix` runs instead of a function. Rejects `emitsh` and `emitsh_*`, whose hygienic locals (`_${fnName}_${varName}`) would start with `_emitsh_`. | `SR-5` |
+| `IdentMacro.checkFnName[T]` | `shFn*`, `externShFn*` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`; rejects shell reserved words (`if`, `then`, `else`, `elif`, `fi`, `do`, `done`, `case`, `esac`, `while`, `until`, `for`, `in`, `function`, `select`, `time`, `[[`, `]]`, and `coproc`, reserved since Bash 4.0), POSIX special builtins (`break`, `continue`, `eval`, `exec`, `exit`, `export`, `readonly`, `return`, `set`, `shift`, `times`, `trap`, `unset`, `:`, `.`), Bash declaration builtins (`local`, `declare`, `typeset`), and `source`, which `bash --posix` runs instead of a function. Rejects `emitsh` and `emitsh_*`, whose hygienic locals (`_${fnName}_${varName}`) would start with `_emitsh_`. Rejects every command that `emitsh` writes into scripts (`cd`, `printf`, `pwd`, `mktemp`, and the rest of `ast.OwnCommand`), because the function would run in its place; the DSL and the renderer take the names of commands from that `enum` only. The name is judged without its `Namespace`. Rejects `command_not_found_handle`, which Bash 4.0+ calls for every command that it does not find; Stage 3 checks it again with the `Namespace`. | `SR-5` |
 | `IdentMacro.checkNamespace` | `Namespace(prefix)` | Literal matching `[A-Za-z_][A-Za-z0-9_]*`; reserves `_emitsh_*`, and rejects `_emitsh`, `emitsh`, and `emitsh_*`, which would put a function or its hygienic locals under `_emitsh_*`. | `SR-5`, `AR-5` |
 | `IdentMacro.checkCapId` | `declareCapability[C]` | Literal `id` matching `[a-z0-9][a-z0-9._-]*` (clean, greppable header token); rejects the ids of core capabilities (`mktemp`), pointing to `Caps`; rejects `C =:= Capability`, `C <:< Mktemp`, and any `C` that is not one concrete type (same rule as `checkCustomStr`), so external libraries cannot forge core capability types, directly or through a generic helper. | `PR-2`, `FR-29` |
 | `LiteralMacro.checkExitCode` | `exit(code: Int)`, `returnCode(code: Int)` | When `code` is a compile-time literal, enforces `0 <= code <= 255`. (Non-literal runtime `Int` values are stored in `Left(code)` and validated in Stage 3.) | `SR-9` |
@@ -927,6 +943,7 @@ macro having run. No consumer can therefore use a value and forget the check.
 | `TypeMacro.checkCustomStr[A](value)` | `typedLit[A](value)` | Inspects `TypeRepr.of[A].dealias`: requires a concrete class, trait, or external opaque type `<:< Str` that is not `=:= Str` and not `<:< Num`, `Path`, or `Silent`, rejecting abstract type parameters, type members, unions, intersections, singleton types (`x.type`, `this.type`, whose value may have further types), `Nothing`, and `Any`. Opaque types are judged by their definition, because their defining scope can convert between the two (`opaque type Fake <: Str = Num`); inside that scope an `opaque type Tag <: Str = Str` is `Str` and is rejected. | `SR-1`, `AR-6` |
 | `TypeMacro.checkClaimable[A]` | `typedCmd`, `shFn*` (`Out`), `externShFn*` (`Out`) | Requires one concrete type by the same rule as `checkCustomStr` (rejecting `Nothing`, abstract types, unions, intersections, and singletons, and judging opaque types by their definition) and refuses any type `<:< Num`. Allows `Str`, `Path`, `Silent`, and concrete user-defined `Str` subtypes. The token names `A`, so a proof for `Str` does not serve `Num`. | `SR-10`, `AR-2`, `AR-6`, `IR-2` |
 | `TypeMacro.checkReadable[A]` | `arg`, `envVar` | As `checkClaimable`, and refuses `Silent` too, which no value from outside can be. | `SR-4`, `SR-10`, `FR-2` |
+| `TypeMacro.kindOf[A]` | `define`, `forEach` | Refuses nothing. Records whether `A` is `<:< Num`, judging an opaque type by its definition; a type that is not one concrete type counts as a number. | `SR-10` |
 | `TypeMacro.checkLibraryExports` | `Target.library` | Inspects each argument's `ShFn` `Args` type and rejects any exported function that has a `Num` parameter, advising the author to accept `Str` and validate with `parseNum`. Stage 3 (`ExportedNumParam`) backs this up for splatted sequences. | `AR-2`, `SR-10` |
 
 ---
@@ -996,10 +1013,12 @@ CompilationUnit[T, C] + CompileConfig
      - Discover ShFn graph transitively from AR-3 roots (main, library exports,
        Script.extraFns when deadCodeElimination = Some(false) per CR-5, plus
        active CapEntry.startupCheck trees when emitCapabilityGuard = true)
-     - Deduplicate FnDefs by FnId, or by matching (targetId, capIds, fixedArity)
+     - Deduplicate FnDefs by FnId, or by matching (targetId, capIds, parameters)
        and cycle-safe structural equality under an owned-ScopeId bijection
        (preserving external ScopeIds so SR-3 leaks are never erased)
-     - Record DuplicateFnName on conflicting bodies (keep first to continue analysis)
+     - Record DuplicateFnName on conflicting bodies (keep first to continue analysis),
+       and on a `def` that calls itself, which makes a new function at every call
+       (of the functions below a repeated name, one per name and depth is followed)
      - Topological sort (helpers before callers; deterministic lexical tie-break & cycle order)
   │
   ▼  Stage 2: Hygiene, Trap Synthesis & DCE Planning (transform.scala)
@@ -1026,11 +1045,13 @@ CompilationUnit[T, C] + CompileConfig
 ### 7.2 Stage 2 Details: Hygiene & Trap Composition (`AR-4`, `AR-8`, `FR-28`)
 
 1. **Variable Hygiene (`AR-4`):**
+   - Until Stage 2 can split `local` (next point), every `FnDef` is treated as a
+     POSIX one: without `local`, a clean name would overwrite the variable of a caller.
    - Every `FnDef` with `targetId == Posix2017` (including POSIX library
      functions imported into a `Bash 3.2+` script) rewrites every
      `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
      operand, `Assign`, `Reassign`, `SaveLastStatus`, `ForIn`, `ReadInto`, `Background.pidVar`,
-     and `RegisterTempCleanup` whose `ownerScopeId` is in `fn.scopeIds` from `v`
+     and `RegisterTempCleanup` whose `ownerScopeId` is one of the function from `v`
      to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
      so hygiene never exports a mangled `_fn_VAR` name.
@@ -1113,11 +1134,11 @@ Stage 3 walks the full linked & transformed AST and checks:
 4. **Misplaced control flow & FD bounds:** `Return` outside any `FnDef`;
    `Break`/`Continue` outside any `While`/`Until`/`ForIn` or with `levels`
    outside `1..loopDepth` (`CR-3.4`). `Subshell` and `Trap` boundaries reset
-   enclosing loop and function depth for this check. `Fd.Custom(num)` outside
-   `0..9` emits `InvalidRedirectFd`.
+   enclosing loop and function depth for this check, and so does an `FnDef` for loops.
+   `Fd.Custom(num)` outside `0..9` emits `InvalidRedirectFd`.
 5. **Recursive `POSIX.1-2017` functions with locals:** detects both direct
    self-recursion and strongly connected mutual recursion cycles where any
-   POSIX function in the cycle declares `locals.nonEmpty` (`CR-3.5`).
+   POSIX function in the cycle declares a local (`CR-3.5`).
 6. **Variable & post-hygiene collisions:** a shell knows a variable by its name
    alone, so two `Var`s of one name would let text into a `Var[Num]`
    (`SR-10`). Rejects a second declaration of a name within one script or
@@ -1130,8 +1151,30 @@ Stage 3 walks the full linked & transformed AST and checks:
    on an `EnvVar` change the same shell variable, and are refused for a declared
    name in either order. Also rejects `ExportVar` on a `Posix2017`
    function-local `ScopeId` (`HygieneCollision`), and verifies no top-level or
-   foreign variable or function matches any synthesized `_${fnName}_${local}`
-   or internal `_emitsh_*` symbol (`CR-3.6`).
+   foreign variable matches any synthesized `_${fnName}_${local}`
+   or internal `_emitsh_*` symbol (`CR-3.6`). Two such names can be equal, as those
+   of `a` with `b_c` and `a_b` with `c`. A literal program, or the operand of
+   `command -v`, that is the name of a function of the unit is refused by the same
+   code, because the function would run. An `EnvVar` in a function that has the
+   name of a variable of the script is refused as `DuplicateLocalVar`, in either
+   order: a text would get into the script's `Var[Num]`. A function and a variable
+   may share a name, because every shell keeps the two apart.
+   - A local whose name has no small letter or ends in `_proxy` is refused
+     (`HygieneCollision`): the shell and other programs know such names, and would
+     see nothing of `_${fnName}_PATH`. The same rule keeps them from DCE.
+   - A builtin that changes a variable by the name in a literal argument (`read`,
+     `unset`, `export`, `getopts`, `printf -v`, `declare`, and their like) is
+     refused if that is a local of the function (`HygieneCollision`), whose name in
+     the shell is another, or, in a function, a variable of the script
+     (`DuplicateLocalVar`). In the script itself, `read`, `unset`, and `export` are
+     refused for its variables, because `readLine`, `unsetEnv`, and `exportVar` do
+     the same in a way that Stage 3 can follow. The others are refused there for a
+     `Var[Num]`: `getopts ab n` puts a letter into `n`, which arithmetic takes for the
+     name of a variable (`SR-10`). `Assign` and `ForIn` record `isNumber` for this,
+     found by `TypeMacro.kindOf`, because Scala erases the type; a type that is not
+     known there counts as a number.
+   - Every check that knows a command by its name asks `ast.Invocation`, which looks
+     through `command` and `builtin` with their options and joins the parts of a word.
 7. **Defense-in-depth target, config & split-`local` audit:** in a `POSIX.1-2017`
    unit (including active `CapEntry.startupCheck` trees when
    `emitCapabilityGuard = true`), rejects any `Bash32`-only node (`AnsiC`,
@@ -1185,7 +1228,8 @@ Stage 3 walks the full linked & transformed AST and checks:
       whose every arm terminates, and that has no redirection, which could
       fail and skip the arms. Nothing in either kind of fallback may divide by a
       run-time number: when it is zero, plain Bash leaves every compound statement
-      around the division, the check included, and goes on after it.
+      around the division, the check included, and goes on after it. A call counts
+      as what the function does, through all that it calls.
     - On `Stmt.Reassign`, a `Break` or `Continue` must not leave a loop that is
       nested inside the scope of the variable's `ownerScopeId`: the variable
       outlives that loop, and would keep the text (`NonTerminatingFallback`).
@@ -1208,13 +1252,18 @@ Stage 3 walks the full linked & transformed AST and checks:
     redirection and without a value at which the shell can stop: a parameter that
     may not be set, `${name:?...}`, or a division. So
     `capture(echo(text) | cmd("tr", "a", "b"))` compiles for a variable, and for
-    `$1` it needs a `define` first.
+    `$1` it needs a `define` first. A function that the capture calls is looked
+    into as well, with the functions that it calls, but not with what it takes into a
+    capture of its own. A condition counts if its output reaches the capture: its
+    status is an answer, but what it printed before a failure is in the value. A
+    `Library` never counts on
+    `pipefail`, which is an option of its caller.
 
 Checks 6, 8, 9, and 12 share one walk (`compiler/Statements.scala`) that follows the
 statements in the order in which the shell reaches them. Its `State` holds the
 visible declarations and the names whose value is unchecked, and what a nested block
-changes in it ends with the block; the names declared so far stay. A loop or a
-function adds one case to that walk. The nodes inside a word come from `ast.Tree`,
+changes in it ends with the block; the names declared so far stay. The main body and
+each function get a walk of their own. The nodes inside a word come from `ast.Tree`,
 which keeps its own worklist, so a list of many thousand commands cannot overflow
 the stack.
 
@@ -1294,6 +1343,13 @@ Key Stage 4 rendering invariants (`CR-6`):
   follows a `Subshell`, because `bash 3.2.57` goes on after one that fails;
   `|| exit` after the parenthesis would turn `set -e` off inside. `Wait` renders
   one `wait` for each job, because `wait` with several gives only the last status.
+- **Failures in Functions (`CR-5`, `SR-7`):** The shell ignores `set -e` in a
+  function that is called in a condition or on the left of `&&` and `||`, plain
+  Bash ignores it in a capture too, and a library cannot know the options of its
+  caller. So each statement of a function that can fail ends with `|| return`, and
+  with `|| exit` in a subshell inside it: a function succeeds only when all its
+  statements do. The last statement needs none, because its status is that of the
+  function, nor do an assignment without a capture and a list that ends in `|| true`.
 - **Precedence Grouping:** Right-hand compound `AndOr` operands and nested
   `Cond` combinations (`And`/`Or`/`Not`) automatically wrap in `{ ...; }` to
   preserve Scala grouping and forbid `! ! cmd` (`FR-7`, `FR-10`).
@@ -1376,7 +1432,9 @@ Key Stage 4 rendering invariants (`CR-6`):
     `ShFn` and its hoisted dependencies through all four pipeline stages
     (including hygiene and verification) into a minimal harness script, prepends
     a temporary directory of executable stub scripts to `PATH` (recording argv),
-    and returns `ExecResult(exitCode, stdout, stderr, stubInvocations)`.
+    and returns `ExecResult(exitCode, stdout, stderr, stubInvocations)`. It
+    refuses what no script could do: another number of arguments, a text for a
+    `Num`, and a stub that a function of the harness would hide.
   - Refuses a stub for a command that the shell runs without looking at `PATH`,
     because the test would run the real one in silence. `command -v` tells: it
     prints no path for a builtin, nor for an applet in the builds of BusyBox

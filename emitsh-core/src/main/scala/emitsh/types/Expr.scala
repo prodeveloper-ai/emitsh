@@ -71,8 +71,11 @@ object WithFallback:
   * parameter as it is. A method that takes a word takes no capture, whose failure the shell would ignore there.
   */
 sealed trait ParamRef[+A <: Str] extends Expr[A]:
+  /** The name that its author gave it. In a function the shell knows a variable by a longer one, so a command such as `read` cannot
+    * take this name to change it.
+    */
   def name: String
-  private[emitsh] def target: Ast.WordPart.VarRef | Int
+  private[emitsh] def target: Ast.WordPart.VarRef | Ast.WordPart.SpecialParam
   private[emitsh] def expand[B <: Str](op: ParamOp): Expr[B] =
     new WordExpr(Ast.Word(Ast.WordPart.ParamExpand(target, op)))
 
@@ -117,13 +120,24 @@ object ParamRef:
       */
     def orFail(message: Arg): Expr[A] = parameter.expand(ParamOp.OrFail(emitsh.types.wordOf(message)))
 
-/** `$1`, `$2` and so on. */
+/** `$1`, `$2` and so on. `ownerScopeId` is the function that has it as a parameter of this type. Without one it is whatever
+  * argument stands there where the expression is used.
+  */
 final class PositionalParam[+A <: Str] private[emitsh] (
-    val index: Int
+    val index: Int,
+    private[emitsh] val ownerScopeId: Option[Ast.ScopeId] = None,
 ) extends ParamRef[A]:
-  def name: String                   = index.toString
-  private[emitsh] def target: Int    = index
-  private[emitsh] def word: Ast.Word = Ast.Word(Ast.WordPart.SpecialParam(name))
+  def name: String                                      = index.toString
+  private[emitsh] def target: Ast.WordPart.SpecialParam = Ast.WordPart.SpecialParam(name, ownerScopeId)
+  private[emitsh] def word: Ast.Word                    = Ast.Word(target)
+
+/** A parameter that a function has moved to a variable of its own, because `"$@"` holds only the arguments after it. */
+private[emitsh] final class LocalParam[+A <: Str](
+    val name: String,
+    ownerScopeId: Ast.ScopeId,
+) extends ParamRef[A]:
+  private[emitsh] def target: Ast.WordPart.VarRef = Ast.WordPart.VarRef(name, Some(ownerScopeId))
+  private[emitsh] def word: Ast.Word              = Ast.Word(target)
 
 /** A variable of the script. It is made together with its first value, so it is never unset (SR-3).
   *

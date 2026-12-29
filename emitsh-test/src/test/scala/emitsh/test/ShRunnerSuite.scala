@@ -103,7 +103,7 @@ object ShRunnerSuite:
   def laterNodes =
     val scope = ScopeId.fresh()
     def read(raw: Boolean) = Stmt.Run(AndOrNode.Single(PipelineNode.ReadInto("line", scope, raw, false, Nil)))
-    val first = Stmt.Assign("line", scope, ast.AssignRhs.WordRhs(Word.lit(""), Nil))
+    val first = Stmt.Assign("line", scope, ast.AssignRhs.WordRhs(Word.lit(""), Nil), isNumber = false)
     val line  = Word(ast.WordPart.VarRef("line", Some(scope)))
     val show  = Stmt.Run(AndOrNode.Single(PipelineNode.Cmd(
       Nil,

@@ -8,7 +8,7 @@ import emitsh.*
 object Goldens:
   final case class Golden(
       name: String,
-      script: () => Script[?, ?],
+      script: () => CompilationUnit[?, ?],
       shell: String,
       config: CompileConfig = CompileConfig.default
   )
@@ -254,7 +254,7 @@ object Goldens:
       "#!/usr/bin/env bash\n# emitsh: target=bash-3.2+ caps=mktemp\n\npwd -P\n",
       CompileConfig(protectiveOptions = ProtectiveOptions(errexit = false, nounset = false, pipefail = Some(false)))
     ),
-  ) ::: ControlFlowGoldens.all
+  ) ::: ControlFlowGoldens.all ::: FunctionGoldens.all
 
   trait Flock extends Capability
   private def twoCapabilities =

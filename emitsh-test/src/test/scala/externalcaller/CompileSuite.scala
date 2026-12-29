@@ -22,7 +22,7 @@ class CompileSuite extends AnyFunSuite:
       // `commands` has what ShellCheck suspects, on purpose: a redirection order, a program called `if`, a
       // printf without values. And it advises against `read` without -r, which readLineRaw is for. ExecutionSuite and ShRunnerSuite run these forms.
       val scripts = Goldens.all.filterNot(g => Set("commands", "reading with backslashes")(g.name))
-      for (dialect, chosen) <- scripts.groupBy(g => if g.shell.startsWith("#!/bin/sh") then "sh" else "bash") do
+      for (dialect, chosen) <- scripts.groupBy(g => if g.shell.contains("target=bash") then "bash" else "sh") do
         val files = chosen.map(g => Files.write(dir.resolve(s"${g.name}.sh"), g.shell.getBytes("UTF-8")))
         val found = ShellCheck.check(dialect, files*).get
         assert(found.exitCode == 0, found.stdout + found.stderr)
@@ -187,6 +187,8 @@ class CompileSuite extends AnyFunSuite:
 
   test("FR-6: a variable for `builtin` is refused, as nothing stops it from staying in the script"):
     assert(refusal(cmd("builtin", "eval", ":").withEnv("V", "x")).contains("bash --posix"))
+    assert(refusal(cmd("command", "-p", "builtin", "eval", ":").withEnv("V", "x")).contains("bash --posix"))
+    assert(refusal(cmd("builtin", scriptPath).withEnv("V", "x")).contains("bash --posix"))
 
   test("a command whose name starts with % is refused, as Bash takes it for a job"):
     for program <- List[String | Expr[Path]]("%x", "%", path("%x"), path("%dir") / "x") do

@@ -48,8 +48,19 @@ lazy val benchmarkLauncher = (project in file("examples/benchmark-launcher"))
     Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
   )
 
+/** Benchmark 4, the half for POSIX: two libraries and a script that uses both. */
+lazy val demoLibs = (project in file("examples/demo-libs"))
+  .dependsOn(emitshCore, emitshTest % Test)
+  .settings(
+    name           := "demo-libs",
+    publish / skip := true,
+    scalacOptions += "-Werror",
+    libraryDependencies += scalatest,
+    Test / unmanagedResourceDirectories += baseDirectory.value / "generated",
+  )
+
 lazy val root = (project in file("."))
-  .aggregate(emitshCore, emitshTest, benchmarkLauncher)
+  .aggregate(emitshCore, emitshTest, benchmarkLauncher, demoLibs)
   .settings(
     name           := "emitsh",
     publish / skip := true,

@@ -2,8 +2,10 @@ package emitsh.test
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import emitsh.ast.Script
+import emitsh.ast.{AndOr, ArgItem, FnDef, Pipeline, ScopeId, Script, Stmt}
 import emitsh.compiler.{CompileConfig, Render}
+import emitsh.dsl.ShFn
+import emitsh.target.{Capability, ShellTarget, Target}
 
 /** Runs scripts in a real shell, with stand-ins for the programs they call (VR-3).
   *
@@ -28,6 +30,43 @@ object ShRunner:
       val file = write(dir.resolve("script.sh"), HostAssert.assertCompiles(script, config))
       runFile(file.toString, shell, Files.createDirectory(dir.resolve("work")), args, env, stdin, stubs)
     }
+
+  /** Runs one function with these arguments, in a script of `target` that holds nothing but the function, those that it calls, and
+    * the call. The result is what the function prints and the status that it ends with.
+    *
+    * In a script Scala checks every call. Here the arguments are any texts, so their number and the numbers among them are checked
+    * before the shell sees them.
+    */
+  def runFn[T <: ShellTarget, C <: Capability](
+      fn: ShFn[T, C, ?, ?],
+      target: Target[T, C],
+      shell: Shell,
+      args: List[String] = Nil,
+      env: Map[String, String] = Map.empty,
+      stdin: String = "",
+      stubs: Map[String, String] = Map.empty,
+      config: CompileConfig = CompileConfig.default,
+  ): ExecResult =
+    checkArguments(fn.fnDef, args)
+    val call   = Pipeline.CallFn(fn.fnDef, List(ArgItem.AllPositional), Nil)
+    val script = new Script[T, C](target.targetId, target.caps, ScopeId.fresh(), List(Stmt.Run(AndOr.Single(call))))
+    val shown  = HostAssert.assertCompiles(script, config)
+    for name <- stubs.keys.toList.sorted if shown.linesIterator.contains(s"$name() {") do
+      throw IllegalArgumentException(
+        s"\"$name\" cannot be a stub: it is a function that this test runs, and the shell would never look for the stub."
+      )
+    runScript(script, shell, args, env, stdin, stubs, config)
+
+  private def checkArguments(fn: FnDef, args: List[String]): Unit =
+    val wanted = if fn.takesMore then s"${fn.fixedArity} or more" else s"${fn.fixedArity}"
+    if args.size < fn.fixedArity || (args.size > fn.fixedArity && !fn.takesMore) then
+      throw IllegalArgumentException(
+        s"the function \"${fn.name}\" takes $wanted arguments, and this test gives it ${args.size}."
+      )
+    for i <- fn.numParams.toList.sorted; text = args(i - 1) if !text.matches("-?(0|[1-9][0-9]*)") do
+      throw IllegalArgumentException(
+        s"parameter $i of the function \"${fn.name}\" is a number, and this test gives it \"$text\", which no script could do."
+      )
 
   /** Runs a script that is already in a file. `file` is the path as the caller of the script writes it, which the
     * script sees as `$0`: it can be relative to `cwd`.

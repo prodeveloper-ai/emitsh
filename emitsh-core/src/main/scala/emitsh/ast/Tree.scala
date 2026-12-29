@@ -16,7 +16,7 @@ private[emitsh] object Tree:
   /** What a node is made of, one level down. */
   def children(node: Node): List[Node] = node match
     case Stmt.Run(commands)                      => List(commands)
-    case Stmt.Assign(_, _, value)                => List(value)
+    case Stmt.Assign(_, _, value, _)             => List(value)
     case Stmt.Reassign(_, _, value)              => List(value)
     case Stmt.SaveLastStatus(_, _, _)            => Nil
     case Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) => Nil
@@ -24,7 +24,7 @@ private[emitsh] object Tree:
       branches.flatMap((cond, body) => cond :: body) ::: elseBody ::: redirects
     case Stmt.While(cond, body, redirects)           => cond :: body ::: redirects
     case Stmt.Until(cond, body, redirects)           => cond :: body ::: redirects
-    case Stmt.ForIn(_, _, items, body, redirects)    => items ::: body ::: redirects
+    case Stmt.ForIn(_, _, items, body, redirects, _) => items ::: body ::: redirects
     case Stmt.Match(scrutinee, branches, redirects)  => scrutinee :: branches.flatMap(_._2) ::: redirects
     case Stmt.Subshell(body, redirects)              => body ::: redirects
     case Stmt.Group(body, redirects)                 => body ::: redirects
@@ -53,6 +53,7 @@ private[emitsh] object Tree:
     case AndOr.Or(left, right)                       => List(left, right)
     case Pipeline.Cmd(env, program, args, redirects) => env.map(_._2) ::: program :: args ::: redirects
     case Pipeline.ReadInto(_, _, _, _, redirects)    => redirects
+    case Pipeline.CallFn(_, args, redirects)         => args ::: redirects
     case Pipeline.CallExternFn(_, args, redirects)   => args ::: redirects
     case Pipeline.Pipe(left, right)                  => List(left, right)
     case Redirect.ToFile(_, path, _)                 => List(path)
@@ -65,14 +66,12 @@ private[emitsh] object Tree:
     case WordPart.Capture(commands, _)               => List(commands)
     case WordPart.Arith(expr)                        => List(expr)
     case WordPart.ParamExpand(target, op)            =>
-      val read = target match
-        case variable: WordPart.VarRef => List(variable)
-        case _: Int                    => Nil
-      read ::: operand(op).toList
-    case WordPart.Lit(_) | WordPart.VarRef(_, _) | WordPart.SpecialParam(_)    => Nil
-    case ArithExpr.BinOp(left, _, right)                                       => List(left, right)
-    case ArithExpr.Expand(part)                                                => List(part)
-    case ArithExpr.Lit(_) | ArithExpr.VarRef(_, _) | ArithExpr.SpecialParam(_) => Nil
+      val read: WordPart = target
+      read :: operand(op).toList
+    case WordPart.Lit(_) | WordPart.VarRef(_, _) | WordPart.SpecialParam(_, _) | WordPart.FnName(_) => Nil
+    case ArithExpr.BinOp(left, _, right)                                                            => List(left, right)
+    case ArithExpr.Expand(part)                                                                     => List(part)
+    case ArithExpr.Lit(_) | ArithExpr.VarRef(_, _) | ArithExpr.SpecialParam(_, _)                   => Nil
 
   /** The word after the operator, if there is one. */
   def operand(op: ParamOp): Option[Word] = op match
@@ -81,3 +80,25 @@ private[emitsh] object Tree:
     case ParamOp.OrFail(message)                 => Some(message)
     case ParamOp.AssignDefault(word)             => Some(word)
     case ParamOp.Strip(_, _, _) | ParamOp.Length => None
+
+  /** The functions that these nodes call themselves or give a command by name, and not those that the functions call. */
+  def calls(roots: List[Node]): List[FnDef] = all(roots).collect {
+    case Pipeline.CallFn(fn, _, _) => fn
+    case WordPart.FnName(fn)       => fn
+  }.toList
+
+  /** The names of the variables that these statements define as numbers. */
+  def numbers(stmts: List[Stmt]): Set[String] = all(stmts).collect {
+    case Stmt.Assign(name, _, _, true)      => name
+    case Stmt.SaveLastStatus(name, _, true) => name
+    case Stmt.ForIn(name, _, _, _, _, true) => name
+    case Stmt.Background(_, name, _)        => name
+  }.toSet
+
+  /** The variables that these statements define, and the scope that each belongs to. */
+  def definitions(stmts: List[Stmt]): List[(String, ScopeId)] = all(stmts).collect {
+    case Stmt.Assign(name, scopeId, _, _)         => (name, scopeId)
+    case Stmt.SaveLastStatus(name, scopeId, true) => (name, scopeId)
+    case Stmt.ForIn(name, scopeId, _, _, _, _)    => (name, scopeId)
+    case Stmt.Background(_, name, scopeId)        => (name, scopeId)
+  }.toList
