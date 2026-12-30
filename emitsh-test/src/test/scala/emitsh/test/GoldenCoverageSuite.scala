@@ -1,6 +1,7 @@
 package emitsh.test
 
-import scala.compiletime.constValueTuple
+import scala.compiletime.constValue
+import scala.compiletime.ops.string.+
 import scala.deriving.Mirror
 import org.scalatest.funsuite.AnyFunSuite
 import emitsh.{Library, Script}
@@ -9,8 +10,16 @@ import externalcaller.Goldens
 
 /** Whether the golden scripts show how every kind of node is written as shell (VR-2). */
 class GoldenCoverageSuite extends AnyFunSuite:
+  /** The names with a space after each. The type is computed in one step, where `constValueTuple` inlines one call for each name and
+    * reaches a limit of the compiler at 31 kinds.
+    */
+  private type Joined[Names <: Tuple] <: String = Names match
+    case EmptyTuple    => ""
+    case first *: rest => (first & String) + " " + Joined[rest]
+
   private inline def kinds[T](using m: Mirror.SumOf[T]): Set[String] =
-    constValueTuple[m.MirroredElemLabels].productIterator.map(_.toString).toSet
+    constValue[Joined[m.MirroredElemLabels]].split(" ").toSet.ensuring(_.size ==
+      constValue[Tuple.Size[m.MirroredElemLabels]])
 
   private def nameOf(node: Any): String = node.asInstanceOf[Product].productPrefix
 
