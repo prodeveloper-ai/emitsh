@@ -48,7 +48,7 @@ You need a JDK (17 or newer), [sbt](https://www.scala-sbt.org) and, for a script
 Publish the library for yourself, on your machine only, and run the example:
 
 ```sh
-sbt 'set ThisBuild / version := "0.1.0-SNAPSHOT"' emitshCore/publishLocal
+sbt 'set ThisBuild / version := "0.1.0-SNAPSHOT"; emitshCore/publishLocal'
 scala-cli run examples/single-file/Greet.scala
 ```
 

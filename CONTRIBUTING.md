@@ -6,7 +6,7 @@ You need a JDK (17 or newer) and sbt.
 
 ```sh
 sbt testFull                 # all suites, in the shells found on this machine
-sbt scalafmtAll scalafmtSbt  # formats the Scala code; do it before you propose a change
+sbt 'scalafmtAll; scalafmtSbt'  # formats the Scala code; do it before you propose a change
 ci/run-matrix.sh             # all suites in the pinned shells, on both Scala versions; needs podman or docker
 ci/smoke-scala-cli.sh        # a script in a single file, with scala-cli
 ci/compile-times.sh          # how long the compiler needs for the library, the examples and very long scripts
