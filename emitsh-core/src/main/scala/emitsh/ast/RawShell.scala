@@ -3,6 +3,7 @@ package emitsh.ast
 import java.util.regex.Pattern
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
+import scala.util.Try
 
 /** What can be seen of shell code that an author wrote by hand, without knowing what it does.
   *
@@ -59,6 +60,29 @@ private[emitsh] object RawShell:
 
   /** Whether it could call `mktemp`. */
   def makesFile(text: String): Boolean = "(?<![A-Za-z0-9_-])mktemp(?![A-Za-z0-9_-])".r.findFirstIn(text).isDefined
+
+  /** The variables that shell code in this node itself reads or changes by their names, as far as emitsh can read it. A word that only
+    * looks like a name is none, and neither is what stands in single quotes.
+    */
+  def variables(node: Node): Set[String] = node match
+    case code: Stmt.RawSh       => ofStatements(code.snippet)
+    case WordPart.RawExpr(text) =>
+      val scan = new Scan(text)
+      scan.expression()
+      scan.read.toSet
+    case cmd: Pipeline.Cmd => Invocation.of(cmd).evaluated.fold(Set.empty)(ofStatements)
+    case _                 => Set.empty
+
+  private def ofStatements(text: String): Set[String] =
+    val scan = new Scan(text)
+    // The text of an `eval` can be one that raw code may not be. Then what stands before that counts.
+    val changed = Try(scan.script()).fold(_ => Nil, code => code.assigned ++ code.invocations.flatMap(_.variables))
+    (scan.read ++ changed).toSet
+
+  private val Name = "(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*".r
+
+  /** The start of `$name`, `${name}`, `${#name}` and `${!name}`. */
+  private val Read = "\\$(?:\\{[#!]?)?([A-Za-z_][A-Za-z0-9_]*)".r
 
   private val Assigning = "\\$\\{!?[A-Za-z0-9_]+(\\[[^\\]]*\\])?:?=|\\$\\{[\\s|]".r
 
@@ -125,6 +149,9 @@ private[emitsh] object RawShell:
     private val commands = ListBuffer.empty[Command]
     private val assigned = mutable.Set.empty[String]
     private val defined  = mutable.Set.empty[String]
+
+    /** The variables whose value it takes. */
+    val read = mutable.Set.empty[String]
 
     /** The here-documents whose text starts on the next line. */
     private val hereDocs = mutable.Queue.empty[HereDoc]
@@ -197,7 +224,9 @@ private[emitsh] object RawShell:
         refuse(
           "backticks hold a backslash, or stand in quotes and hold some, which the shells read in different ways. Write $(...)"
         )
-      commands ++= new Scan(inside).script().commands.map(_.copy(inCopy = true))
+      val scan = new Scan(inside)
+      commands ++= scan.script().commands.map(_.copy(inCopy = true))
+      read ++= scan.read
       pos = end + 1
 
     /** Commands up to the end of the text, or up to the character that closes them. */
@@ -433,7 +462,9 @@ private[emitsh] object RawShell:
                 s"a line of the here-document \"$delimiter\" ends with a backslash, which joins the next one to it, also the one that " +
                   s"ends the text. Write <<'$delimiter' if nothing in it is to be expanded"
               )
-            new Scan(written).hereDocLine(delimiter)
+            val scan = new Scan(written)
+            scan.hereDocLine(delimiter)
+            read ++= scan.read
 
     /** One line of a here-document. What starts in it has to end in it: the shells look for the end of the text at different times. */
     private def hereDocLine(delimiter: String): Unit =
@@ -540,6 +571,7 @@ private[emitsh] object RawShell:
           depth += (if peek == '(' then 1 else -1)
           pos += 1
         else step(inQuotes = true)
+      read ++= Name.findAllIn(text.substring(start, pos))
       // A shell without ((...)) reads two subshells here.
       if isStatement then
         for word <- "[a-z]+|\\{".r.findAllIn(text.substring(start, pos)) if Starts(word) do
@@ -614,6 +646,7 @@ private[emitsh] object RawShell:
 
     /** One character, or all that a quote, a backslash or a dollar stands for. */
     private def step(inQuotes: Boolean, inHereDoc: Boolean = false): Unit =
+      if peek == '$' then Read.findPrefixMatchOf(text.substring(pos)).foreach(read += _.group(1))
       if looksAt("\\") then
         if pos + 1 >= text.length then
           refuse("the backslash at its end would join it with what the script has after it")

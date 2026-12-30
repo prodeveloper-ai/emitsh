@@ -159,6 +159,11 @@ private[emitsh] final case class Invocation(
         Some(s"$command with an option that only the running script knows")
       else None
 
+  /** The shell code that `eval` runs, if all of it is a plain text. */
+  def evaluated: Option[String] =
+    if name.contains("eval") && args.forall(_.literal.isDefined) then Some(args.flatMap(_.literal).mkString(" "))
+    else None
+
   /** The program that `exec` puts in the place of the shell. */
   def replacement: Option[String] =
     if name.contains("exec") then options("", withValue = "a").rest.headOption.flatMap(_.literal) else None

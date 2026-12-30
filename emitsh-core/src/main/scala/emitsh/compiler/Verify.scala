@@ -346,7 +346,9 @@ private final class Names(
     */
   private def hidden(user: Option[FnDef], body: List[Stmt]): Unit =
     val used = Tree.all(body).collect { case Stmt.Trap(action, _) => action }.flatMap(action =>
-      Tree.definitions(action).map(_._1) ::: Tree.all(action).flatMap(Tree.variable(_)).map(_._1).toList
+      Tree.definitions(action).map(_._1) ::: Tree.all(action).flatMap(node =>
+        Tree.variable(node).map(_._1) ++ RawShell.variables(node)
+      ).toList
     )
     // One that the function itself has is refused as such.
     val own = user.toSet.flatMap(fn => Tree.definitions(fn.body).map(_._1))

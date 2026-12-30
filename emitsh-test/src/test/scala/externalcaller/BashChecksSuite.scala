@@ -194,6 +194,31 @@ class BashChecksSuite extends AnyFunSuite:
       UncheckedNumRead
     )()
 
+  test("ES006: shell code in a trap does not find the local variable of the function that it interrupts"):
+    val f = B.shFn0[Str]("f") { val state = define("state", "local"); sh(echo(state)) }
+    def trap(action: Body): Body = { onTrap(Signal.EXIT)(action); sh(f()) }
+    val codes = List(
+      "echo $state", "echo \"a ${state:-b}\"", "echo ${#state}", "state=1", "state[1]=a", "read -r state",
+      "unset state",
+      "for state in a; do :; done", "echo $((state + 1))", "echo $(echo \"$state\")", "echo `echo $state`",
+      "cat <<E\n$state\nE",
+    )
+    for code <- codes; action <- List[Body](unsafeRawSh(code), sh(cmd("eval", code))) do
+      withClue(code)(refused(trap(action), HygieneCollision)("a trap uses \"state\"", "inside \"f\""))
+    refused(trap(sh(echo(unsafeRawExpr[Str]("\"$state\"")))), HygieneCollision)("a trap uses \"state\"")
+    // A word is not the variable, and neither is what the shell does not expand.
+    for code <- List(
+        "echo state", "echo 'a $state'", "awk '{ print $state }' f", "echo \"\\$state\"", "echo $states ${a_state}",
+        "state",
+        "cat <<'E'\n$state\nE", "state=1 env",
+      )
+    do
+      withClue(code):
+        accepted(trap(unsafeRawSh(code)))
+        accepted(trap(sh(cmd("eval", code))))
+    accepted { unsafeRawSh("echo $state"); sh(f()) }
+    accepted(trap(sh(cmd("echo", "$state"))))
+
   test("ES007: a trap that a function of Bash sets does not use its local variables"):
     def setting(action: (Var[Num], ArrayVar[Num]) => Body) = fn:
       val n    = define("n", 1)
@@ -214,6 +239,8 @@ class BashChecksSuite extends AnyFunSuite:
       (_, _) => unsafeRawSh("echo \"$n\""),
       (_, _) => unsafeRawSh("list=(2)"),
       (_, _) => sh(echo(unsafeRawExpr[Str]("\"$n\""))),
+      (_, _) => sh(cmd("eval", "echo $n")),
+      (_, _) => sh(cmd("command", "eval", "echo", "$n")),
     )
     for (action, i) <- actions.zipWithIndex do
       withClue(i)(check(

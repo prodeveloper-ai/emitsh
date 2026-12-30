@@ -1235,8 +1235,10 @@ CompilationUnit[T, C] + CompileConfig
    - A trap in a function reads its variables by their hygienic names, which are
      there for the whole script. The local variables of a `Bash 3.2+` function end
      with the call, and the trap can run after it, so there Stage 3 refuses such a
-     trap (`CrossScopeVarLeak`), and one whose raw code has the name of such a
-     variable. Keeping those variables global would take from the author what `local`
+     trap (`CrossScopeVarLeak`), and one whose raw code, or plain text for `eval`, has
+     the name of such a variable. A trap anywhere can interrupt such a function, so
+     code of these kinds that uses a variable of that name is refused as well
+     (`HygieneCollision`); there a mere word does not count. Keeping those variables global would take from the author what `local`
      promises.
    - A status inside a trap is always written out, `|| exit "$?"` and
      `|| return "$?"`, in the functions that a trap can call as well: a bare `exit`

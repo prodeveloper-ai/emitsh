@@ -124,9 +124,11 @@ private[compiler] final class Statements(
           "wherever the script is when the signal comes, or at the end",
         "Set the trap in the script itself, with a variable of the script. Or let the trap call a function, which has variables of its own.",
       )
-    val raw = action.collect:
-      case Stmt.RawSh(text, _)    => text
-      case WordPart.RawExpr(text) => text
+    val raw = action.flatMap:
+      case Stmt.RawSh(text, _)    => Some(text)
+      case WordPart.RawExpr(text) => Some(text)
+      case cmd: Pipeline.Cmd      => Invocation.of(cmd).evaluated
+      case _                      => None
     for name <- own.map(_._1).distinct.find(name => !name.forall(_.isDigit) && raw.exists(RawShell.mentions(_, name)))
     do
       error(
