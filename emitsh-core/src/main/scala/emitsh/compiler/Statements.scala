@@ -129,12 +129,25 @@ private[compiler] final class Statements(
       case Stmt.SaveLastStatus(name, owner, _) if own.contains((name, owner)) => name
       case Stmt.ArrayAppend(name, owner, _) if own.contains((name, owner))    => name
       case Stmt.ArraySet(name, owner, _, _) if own.contains((name, owner))    => name
+      case Stmt.ExportVar(name, Some(owner)) if own.contains((name, owner))   => name
     for name <- used do
       error(
         ErrorCode.CrossScopeVarLeak,
         s"a trap in a function uses \"$name\", a variable of the function. It is `local` and ends with the call, and the trap runs " +
           "wherever the script is when the signal comes, or at the end",
         "Set the trap in the script itself, with a variable of the script. Or let the trap call a function, which has variables of its own.",
+      )
+    val raw = action.collect:
+      case Stmt.RawSh(text, _)    => text
+      case WordPart.RawExpr(text) => text
+    for name <- own.map(_._1).distinct.find(name => !name.forall(_.isDigit) && raw.exists(RawShell.mentions(_, name)))
+    do
+      error(
+        ErrorCode.CrossScopeVarLeak,
+        s"raw code in a trap in a function has the word \"$name\", and the function has a variable \"$name\". It is `local` and ends with " +
+          "the call, and the trap runs wherever the script is when the signal comes, or at the end",
+        "Set the trap in the script itself, with a variable of the script. If the word means something else, choose another name for " +
+          "the variable of the function.",
       )
 
   private def moves(body: List[Stmt]): Option[String] = Tree.all(body).collectFirst:

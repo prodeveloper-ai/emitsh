@@ -209,7 +209,11 @@ class BashChecksSuite extends AnyFunSuite:
       (_, a) => sh(show(a.all)),
       (_, a) => a.append(1),
       (_, a) => a(0) = 1,
+      (n, _) => exportVar(n),
       (_, _) => { define("m", 1); () },
+      (_, _) => unsafeRawSh("echo \"$n\""),
+      (_, _) => unsafeRawSh("list=(2)"),
+      (_, _) => sh(echo(unsafeRawExpr[Str]("\"$n\""))),
     )
     for (action, i) <- actions.zipWithIndex do
       withClue(i)(check(
@@ -218,6 +222,8 @@ class BashChecksSuite extends AnyFunSuite:
         CrossScopeVarLeak
       )("a trap in a function", "in the script itself"))
     accepted(sh(setting((_, _) => sh(echo("end")))()))
+    accepted(sh(setting((_, _) => { exportVar(envVar[Str]("OTHER")); unsafeRawSh("echo \"$other\"") })()))
+    accepted { val n = define("n", 1); onTrap(Signal.EXIT) { exportVar(n); unsafeRawSh("echo \"$n\"") } }
     accepted { val n = define("n", 1); onTrap(Signal.EXIT)(sh(echo(n))) }
 
   test("ES005: only a function whose variables are those of the script cannot call itself"):
