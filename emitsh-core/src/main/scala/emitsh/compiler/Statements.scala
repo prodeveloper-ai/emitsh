@@ -218,17 +218,25 @@ private[compiler] final class Statements(
 
   /** The first statement after one that always leaves the block. */
   private def unreachable(stmts: List[Stmt]): Unit =
-    val leaving = stmts.dropRight(1).collectFirst:
-      case Stmt.Exit(_)     => "exit"
-      case Stmt.Return(_)   => "returnCode"
-      case Stmt.Break(_)    => "breakLoop"
-      case Stmt.Continue(_) => "continueLoop"
-    leaving.foreach: name =>
-      error(
-        ErrorCode.UnreachableStmt,
-        s"the statements after $name in the same block never run",
-        s"Remove them, or put $name after them. If it is meant for one case only, write it inside when(...).",
-      )
+    for (stmt, ends) <- stmts.dropRight(1).map(stmt => stmt -> Tree.ends(stmt)).find(_._2.nonEmpty) do
+      val names = ends.collect {
+        case Stmt.Exit(_)     => "exit"
+        case Stmt.Return(_)   => "returnCode"
+        case Stmt.Break(_)    => "breakLoop"
+        case Stmt.Continue(_) => "continueLoop"
+      }.distinct.mkString(" or ")
+      if ends.contains(stmt) then
+        error(
+          ErrorCode.UnreachableStmt,
+          s"the statements after $names in the same block never run",
+          s"Remove them, or put $names after them. If it is meant for one case only, write it inside when(...).",
+        )
+      else
+        error(
+          ErrorCode.UnreachableStmt,
+          s"the statements after a group, a when or a matchOn that always ends with $names never run",
+          "Remove them, or put them before it. If they are meant for one case only, let the branch for that case go on.",
+        )
 
   private def statement(before: State, stmt: Stmt): State = stmt match
     case Stmt.Run(commands) =>
@@ -871,15 +879,9 @@ private[compiler] final class Statements(
     Tree.calls(stmts).forall(divides(_).isEmpty)
 
   /** Whether the shell surely leaves the script, the function or the loop at the end of these statements. */
-  private def terminates(stmts: List[Stmt]): Boolean = stmts.lastOption.exists:
-    case Stmt.Exit(code)                  => !code.exists(canFail)
-    case Stmt.Return(code)                => !code.exists(canFail)
-    case Stmt.Break(_) | Stmt.Continue(_) => true
-    // A redirection that fails would skip the branches.
-    case Stmt.If(branches, elseBody, Nil) => branches.forall((_, body) => terminates(body)) && terminates(elseBody)
-    case Stmt.Match(_, branches, Nil)     =>
-      branches.exists(_._1.contains(CasePattern.Glob("*"))) && branches.forall((_, body) => terminates(body))
-    case _ => false
+  private def terminates(stmts: List[Stmt]): Boolean =
+    val ends = Tree.ends(stmts)
+    ends.nonEmpty && !Tree.all(ends).exists { case word: Word => canFail(word); case _ => false }
 
   /** Bash skips a command with a division by zero in it, `exit` as well, and leaves every statement that is around it. */
   private def canFail(word: Word): Boolean = Tree.all(List(word)).exists:

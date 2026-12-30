@@ -1255,7 +1255,10 @@ the transformed one, which has the final names. It checks:
 2. **Dynamic heredoc delimiter collisions** across all literal and expanded
    heredocs (`CR-3.2`).
 3. **Unreachable statements** after unconditional `Exit`, `Return`, `Break`, or
-   `Continue` in the same statement list, once for each list (`CR-3.3`).
+   `Continue` in the same statement list, once for each list (`CR-3.3`). A `Group`,
+   and an `If` or a `Match` with a complete fallback, count as well if every way
+   through them ends so and they have no redirection, which could fail and skip the
+   body. `Tree.ends` says this for all checks that ask whether statements end.
 4. **Misplaced control flow & FD bounds:** `Return` outside any `FnDef`;
    `Break`/`Continue` outside any `While`/`Until`/`ForIn` or with `levels`
    outside `1..loopDepth` (`CR-3.4`). `Subshell` and `Trap` boundaries reset
@@ -1384,10 +1387,8 @@ the transformed one, which has the final names. It checks:
 12. **Integer-parsing soundness & library boundaries (`SR-10`, `AR-2`):** while a
     `ParseNumRhs` checks a text, the target variable already holds it.
     - `NumFallback.Abort(body)` must terminate, or the text would be used as a
-      number (`NonTerminatingFallback`): it ends with `Exit`, `Return`, `Break`,
-      or `Continue`, or with an `If`/`Match` that has a complete fallback and
-      whose every arm terminates, and that has no redirection, which could
-      fail and skip the arms. Nothing in either kind of fallback may divide by a
+      number (`NonTerminatingFallback`): its last statement surely leaves, as in
+      item 3. Nothing in either kind of fallback may divide by a
       run-time number: when it is zero, plain Bash leaves every compound statement
       around the division, the check included, and goes on after it. A call counts
       as what the function does, through all that it calls.

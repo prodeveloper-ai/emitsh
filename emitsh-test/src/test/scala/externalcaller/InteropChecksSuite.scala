@@ -158,6 +158,13 @@ class InteropChecksSuite extends AnyFunSuite:
       UncheckedNumRead
     )("End the trap with exit", "subshell")
     accepted { define("n", 1); onTrap(Signal.INT)(subshell()(sh(legacy()))) }
+    // Every way through the trap counts, and Bash goes on after an `exit` that divides by zero.
+    def trap(end: Body): Body = { define("n", 1); onTrap(Signal.INT) { sh(legacy()); end } }
+    accepted(trap(when(yes)(exit(1)).otherwise(exit(2))))
+    accepted(trap(group()(exit(1))))
+    refused(trap(when(yes)(exit(1))), UncheckedNumRead)("End the trap with exit")
+    refused(trap(group(Redirect.stdoutTo(path("f")))(exit(1))), UncheckedNumRead)()
+    refused(trap(exit(5 / unsafeNonZero(argCount * 0 + 1))), CrossScopeVarLeak, UncheckedNumRead)()
     accepted { define("n", "1"); onTrap(Signal.INT)(sh(legacy())) }
     refused({ val n = define("n", 1); onTrap(Signal.INT) { exit(n) }; sh(legacy()) }, UncheckedNumRead)()
     accepted { val n = define("n", 1); onTrap(Signal.INT) { exit(n) }; subshell()(sh(legacy())) }

@@ -62,7 +62,7 @@ What is deferred is not there yet, and may come in a later version.
 | `exit` with a negative number that is known only at run time | limit | dash and BusyBox stop with an error and status 2, and Bash wraps the number: -1 is 255. BusyBox also refuses `-0`, which `parseNum` accepts. |
 | `exit(n)` with a number above 255 that is known only at run time | limit | The shell keeps the last 8 bits, so 256 and 512 are 0, which means success. Check the number before, or exit with a number that is written in the script. |
 | An exit status outside 0 to 255 that Scala knows | refused | The shell has no such status. A literal is refused while the Scala code compiles, and a number that Scala calculates when the script is compiled. |
-| A statement after `exit`, `returnCode`, `breakLoop()` or `continueLoop()` in the same block | refused | It would never run. |
+| A statement after `exit`, `returnCode`, `breakLoop()` or `continueLoop()` in the same block, or after a `group`, `when` or `matchOn` in which every way ends with one of these | refused | It would never run. |
 | `scriptPath` of a script started through a link to the file | limit | `$0` is the path of the link, so `dirname(scriptPath)` is the folder of the link. A link to a folder above the script is resolved by `cd(...) && pwd()`. |
 | `scriptPath` of a script started as `bash name.sh` and found on PATH | limit | `$0` is `name.sh`, so `dirname(scriptPath)` is the directory of the caller. |
 | `commandCheck` with a path | refused | `command -v /tmp` succeeds in dash and BusyBox, although a directory cannot run. Write `cmd("test", "-f", file) && cmd("test", "-x", file)`. A name that is a path only at run time is not noticed. |

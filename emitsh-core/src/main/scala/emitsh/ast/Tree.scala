@@ -128,3 +128,25 @@ private[emitsh] object Tree:
     case Stmt.Background(_, name, scopeId)        => (name, scopeId)
     case Stmt.TempDir(_, name, scopeId)           => (name, scopeId)
   }.toList
+
+  /** Where the shell surely leaves these statements, so that nothing after them runs: at one of these `exit`, `returnCode`,
+    * `breakLoop` or `continueLoop`. It is empty if the shell can come to what follows. A subshell and a loop let it go on, and so
+    * does whatever has a redirection: were that to fail, some shells would skip the body.
+    *
+    * What this does not know is a division by zero in an `exit`, at which Bash goes on.
+    */
+  def ends(stmts: List[Stmt]): List[Stmt] = stmts.lastOption.toList.flatMap(ends)
+
+  def ends(stmt: Stmt): List[Stmt] =
+    // One way that goes on is enough for the shell to go on.
+    def each(ways: List[List[Stmt]]): List[Stmt] =
+      val found = ways.map(ends)
+      if found.exists(_.isEmpty) then Nil else found.flatten
+    stmt match
+      case Stmt.Exit(_) | Stmt.Return(_) | Stmt.Break(_) | Stmt.Continue(_) => List(stmt)
+      case Stmt.Group(body, Nil)                                            => ends(body)
+      case Stmt.If(branches, elseBody, Nil)                                 => each(branches.map(_._2) :+ elseBody)
+      case Stmt.Match(_, branches, Nil) if branches.exists(_._1.contains(CasePattern.Glob("*"))) =>
+        each(branches.map(_._2))
+      // The stricter answer for the checks that ask whether a block ends.
+      case _ => Nil

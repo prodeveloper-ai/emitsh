@@ -160,6 +160,13 @@ class ControlFlowSuite extends AnyFunSuite, ParallelTestExecution:
         sh(show(m * 2))
     assert(ShRunner.runScript(script, shell, hostile :+ "3") == printed(List(5, -6, 10, 8)))
 
+  inEveryShell("ES020: a group that ends the script lets no text take the place of a number"): shell =>
+    val script = posix:
+      val n = define("n", parseNum(arg[Str](1)) orElse group() { sh(show("none")); exit(3) })
+      sh(show(n + 1))
+    assert(runAll(shell, Run(script, List("4")), Run(script, List("n[$(echo RAN >&2)]"))) ==
+      List(printed(List(5)), printed(List("none")).copy(exitCode = 3)))
+
   inEveryShell("FR-8: redirections apply from left to right"): shell =>
     val both   = cmd("sh", "-c", "echo out; echo err >&2")
     val script = posix:

@@ -47,6 +47,21 @@ class ChecksSuite extends AnyFunSuite:
     refused(when(yes) { exit(1); exit(2) }.otherwise { exit(1); exit(2) }, UnreachableStmt, UnreachableStmt)()
     refused(matchOn(outside)(caseOf(lit("a")) { exit(1); exit(2) }), UnreachableStmt)()
     refused(subshell() { exit(1); exit(2) }, UnreachableStmt)()
+    refused({ group()(exit(1)); sh(echo("a")) }, UnreachableStmt)("always ends with exit", "let the branch")
+    refused({ when(yes)(exit(1)).otherwise(group()(exit(2))); sh(echo("a")) }, UnreachableStmt)("ends with exit never")
+    refused(
+      { matchOn(outside)(caseOf(lit("a"))(exit(1)), caseOf(glob("*"))(exit(2))); sh(echo("a")) },
+      UnreachableStmt
+    )()
+    refused(
+      forEach("i", 1) { i => when(i === 1)(breakLoop()).otherwise(continueLoop()); sh(echo(i)) },
+      UnreachableStmt
+    )("breakLoop or continueLoop")
+    // The shell comes to the next statement if one way goes on, or if a redirection fails.
+    accepted { when(yes)(exit(1)).otherwise(sh(trueCmd)); sh(echo("a")) }
+    accepted { matchOn(outside)(caseOf(lit("a"))(exit(1))); sh(echo("a")) }
+    accepted { group(Redirect.stdoutTo(path("f")))(exit(1)); sh(echo("a")) }
+    accepted { loopWhile(yes)(breakLoop()); sh(echo("a")) }
     accepted { when(yes)(exit(1)); sh(echo("a")) }
     accepted { subshell()(exit(0)); sh(echo("a")) }
     accepted { sh(echo("a")); exit(1) }
@@ -639,6 +654,12 @@ class ChecksSuite extends AnyFunSuite:
       fallback(matchOn(outside, Redirect.stdoutTo(path("f")))(caseOf(glob("*"))(exit(1)))),
       NonTerminatingFallback
     )()
+    refused(fallback(group(Redirect.stdoutTo(path("f")))(exit(1))), NonTerminatingFallback)()
+    refused(fallback(group()(sh(trueCmd))), NonTerminatingFallback)()
+    refused(fallback(group()(subshell()(exit(1)))), NonTerminatingFallback)()
+    refused(fallback(group()(exit(5 / unsafeNonZero(argCount)))), NonTerminatingFallback)()
+    accepted(fallback(group()(exit(1))))
+    accepted(fallback(group()(when(yes)(group()(exit(1))).otherwise(exit(2)))))
     accepted(fallback(when(yes)(exit(1)).elif(yes)(exit(2)).otherwise(exit(3))))
     accepted(fallback(matchOn(outside)(caseOf(lit("a"))(exit(1)), caseOf(lit("b"), glob("*"))(exit(1)))))
 

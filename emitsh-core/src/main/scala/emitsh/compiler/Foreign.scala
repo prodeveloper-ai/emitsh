@@ -51,7 +51,7 @@ private[compiler] final class Foreign(
       val _ = statements(body, Map.empty)
 
   private def goesOn(trap: Stmt.Trap): Unit =
-    if trap.signals.exists(_ != Signal.EXIT) && !endsWithExit(trap.action) then
+    if trap.signals.exists(_ != Signal.EXIT) && !Traps.endsScript(trap.action, functions) then
       first(Runs.shells(trap.action)._1, foreignCalls, rawFunctions).foreach: what =>
         error(
           s"a trap runs $what and the script goes on after it. That is code which ${Product} has not written, and it could give a number of " +
@@ -74,10 +74,6 @@ private[compiler] final class Foreign(
 
   private def setsForSignal(call: Invocation): Boolean =
     call.trap.exists(change => change.sets && change.acts && change.signals.exists(!_.contains(Signal.EXIT.toString)))
-
-  private def endsWithExit(action: List[Stmt]): Boolean = action.lastOption.exists:
-    case Stmt.Exit(_) => true
-    case _            => false
 
   private def statements(stmts: List[Stmt], before: Doubts): Doubts = stmts.foldLeft(before)(statement)
 

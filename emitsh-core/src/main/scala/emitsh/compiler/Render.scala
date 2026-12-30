@@ -138,14 +138,9 @@ private final class Render(
 
   def script(main: List[Stmt], errexit: Boolean): List[String] =
     val end =
-      if marksEnd && !leaves(main) then List(s"${Startup.Ended}=$$?") else Nil
+      // ShellCheck reports a line that cannot run.
+      if marksEnd && Tree.ends(main).isEmpty then List(s"${Startup.Ended}=$$?") else Nil
     statements(main, Place(None, isLast = false, errexit)) ::: end
-
-  /** Whether a statement after these could not run, which ShellCheck reports. */
-  private def leaves(stmts: List[Stmt]): Boolean = stmts.lastOption.exists:
-    case Stmt.Exit(_)                   => true
-    case Stmt.If(branches, orElse, Nil) => branches.forall((_, body) => leaves(body)) && leaves(orElse)
-    case _                              => false
 
   def function(function: HygienicFn, inTrap: Boolean): List[String] =
     val place = Place(Some(OwnCommand.Return), isLast = true, errexit = false, inTrap, Transform.hasLocal(function.fn))

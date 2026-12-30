@@ -386,6 +386,15 @@ class TrapChecksSuite extends AnyFunSuite:
     val shell = HostAssert.assertCompiles(script(sh(cmd("-odd"))), CompileConfig(emitCommandGuard = true))
     assert(shell.contains("command -v -- -odd >/dev/null 2>&1 || _emitsh_missing 'needs the command -odd'\n"), shell)
 
+  test("AR-8: a script that every way leaves with exit gets no line after them"):
+    def marks(end: Body) =
+      accepted { val tmp = mktempDir("a"); sh(echo(tmp, arg[Str](1))); end }.contains("\n_emitsh_ended=$?\n")
+    val branch: Body = when(yes)(exit(1)).otherwise(group()(exit(2)))
+    for end <- List[Body](exit(0), branch, matchOn(arg[Str](1))(caseOf(glob("a*"))(exit(1)), caseOf(glob("*"))(branch)))
+    do assert(!marks(end))
+    for end <- List[Body](sh(trueCmd), when(yes)(exit(1)), matchOn(arg[Str](1))(caseOf(glob("a*"))(exit(1)))) do
+      assert(marks(end))
+
   test("CR-5, FR-29: a library gets no checks at the start, and a script gets none unasked"):
     val guards = CompileConfig(emitCommandGuard = true, emitCapabilityGuard = true)
     assert(!HostAssert.assertCompiles(mk.library(f(sh(cmd("git")))), guards).contains("missing"))
