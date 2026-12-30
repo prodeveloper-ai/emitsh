@@ -27,8 +27,10 @@ private[compiler] object UnusedVars:
         case Stmt.Assign(name, scope, value, _) if !removable.contains((name, scope)) => names(List(value)).foreach(use)
         case Stmt.Assign(_, _, _, _)                                                  => ()
         // The value of a variable is part of its assignment, which is looked at above.
-        case stmt: Stmt => (changes(stmt) ++ names(operands(stmt))).foreach(use)
-        case _          => ()
+        // The statements inside it are looked at by themselves.
+        case stmt: Stmt =>
+          (mentioned(stmt) ++ names(Tree.children(stmt).filterNot(_.isInstanceOf[Stmt]))).foreach(use)
+        case _ => ()
       while left.nonEmpty do removable.get(left.dequeue()).foreach(value => names(List(value)).foreach(use))
       nodes.collect {
         case Stmt.Assign(name, scope, _, _) if removable.contains((name, scope)) && !used((name, scope)) =>
@@ -40,36 +42,16 @@ private[compiler] object UnusedVars:
     if unused.isEmpty then script
     else
       val dropped = unused.toSet
+      val rest    = new Rewrite:
+        override protected def statement(stmt: Stmt): List[Stmt] = stmt match
+          case Stmt.Assign(name, scope, _, _) if dropped((name, scope)) => Nil
+          case _                                                        => super.statement(stmt)
       script.copy(
-        main = drop(script.main, dropped),
-        functions = script.functions.map(f => f.copy(body = drop(f.body, dropped))),
+        main = rest.statements(script.main),
+        functions = script.functions.map(f => f.copy(body = rest.statements(f.body))),
       )
 
-  private def drop(stmts: List[Stmt], names: Set[Variable]): List[Stmt] = stmts.flatMap:
-    case Stmt.Assign(name, scope, _, _) if names((name, scope)) => Nil
-    case Stmt.Assign(name, scopeId, value, isNumber) => List(Stmt.Assign(name, scopeId, inside(value, names), isNumber))
-    case Stmt.Reassign(name, owner, value)           => List(Stmt.Reassign(name, owner, inside(value, names)))
-    case Stmt.If(branches, elseBody, redirects)      =>
-      List(Stmt.If(branches.map((cond, body) => cond -> drop(body, names)), drop(elseBody, names), redirects))
-    case Stmt.While(cond, body, redirects) => List(Stmt.While(cond, drop(body, names), redirects))
-    case Stmt.Until(cond, body, redirects) => List(Stmt.Until(cond, drop(body, names), redirects))
-    case Stmt.ForIn(name, scopeId, items, body, redirects, isNumber) =>
-      List(Stmt.ForIn(name, scopeId, items, drop(body, names), redirects, isNumber))
-    case Stmt.Match(value, branches, redirects) =>
-      List(Stmt.Match(value, branches.map((p, body) => p -> drop(body, names)), redirects))
-    case Stmt.Subshell(body, redirects) => List(Stmt.Subshell(drop(body, names), redirects))
-    case Stmt.Group(body, redirects)    => List(Stmt.Group(drop(body, names), redirects))
-    case Stmt.Trap(action, signals)     => List(Stmt.Trap(drop(action, names), signals))
-    case other                          => List(other)
-
-  private def inside(value: AssignRhs, names: Set[Variable]): AssignRhs = value match
-    case AssignRhs.WordRhs(word, fallback)                            => AssignRhs.WordRhs(word, drop(fallback, names))
-    case AssignRhs.ParseNumRhs(source, trim, NumFallback.Abort(body)) =>
-      AssignRhs.ParseNumRhs(source, trim, NumFallback.Abort(drop(body, names)))
-    case AssignRhs.ParseNumRhs(source, trim, NumFallback.Default(prelude, number)) =>
-      AssignRhs.ParseNumRhs(source, trim, NumFallback.Default(drop(prelude, names), number))
-
-  /** Every list of statements in the script. */
+  /** The lists of statements in the script. The variables of one that is missing here would stay in the script, and nothing else. */
   private def lists(main: List[Stmt]): List[List[Stmt]] = main :: Tree.all(main).toList.flatMap:
     case AssignRhs.WordRhs(_, fallback)  => List(fallback)
     case NumFallback.Abort(body)         => List(body)
@@ -121,7 +103,12 @@ private[compiler] object UnusedVars:
     case Stmt.Run(commands) => Tree.all(List(commands)).exists:
         case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "return"))
         case _                 => false
-    case _ => false
+    // None of these reads `$?`, and a block of theirs runs after something that sets it.
+    case Stmt.Assign(_, _, _, _) | Stmt.Reassign(_, _, _) | Stmt.ArrayDecl(_, _, _, _) | Stmt.ArrayAppend(_, _, _) |
+        Stmt.ArraySet(_, _, _, _) | Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.If(_, _, _) | Stmt.While(_, _, _) |
+        Stmt.Until(_, _, _) | Stmt.Background(_, _, _) | Stmt.Wait(_) | Stmt.Shift(_) | Stmt.SetPositional(_) |
+        Stmt.ExecRedirects(_) | Stmt.TempDir(_, _, _) | Stmt.Source(_) | Stmt.Trap(_, _) | Stmt.ResetTrap(_) |
+        Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_) => false
 
   /** Variables that the shell and other programs use have names in capitals, so `PATH` or `LC_ALL` can have an effect without a
     * reader in the script. POSIX leaves names with a small letter to applications; `http_proxy` and its like are the known ones
@@ -135,9 +122,14 @@ private[compiler] object UnusedVars:
     case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0 => false
     case WordPart.RawExpr(_)                                => false
     case WordPart.SpecialParam(symbol, owner) => owner.isDefined || !symbol.forall(_.isDigit) || symbol == "0"
-    case WordPart.ParamExpand(_, ParamOp.OrFail(_) | ParamOp.AssignDefault(_)) => false
-    case ArithExpr.BinOp(_, "/" | "%", _)                                      => false
-    case _                                                                     => true
+    case WordPart.ParamExpand(_, ParamOp.OrFail(_) | ParamOp.AssignDefault(_))                                  => false
+    case WordPart.ParamExpand(_, _) | WordPart.VarRef(_, Some(_)) | WordPart.ArrayLen(_, _) | WordPart.Arith(_) => true
+    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.FnName(_)                                               => true
+    case ArithExpr.BinOp(_, "/" | "%", _)                                                                       => false
+    case ArithExpr.BinOp(_, _, _) | ArithExpr.Expand(_) | ArithExpr.Lit(_)                                      => true
+    case ArithExpr.VarRef(_, _) | ArithExpr.SpecialParam(_, _)                                                  => true
+    // Of these only a capture could hold any but the word itself.
+    case _: (Stmt | AssignRhs | NumFallback | Cond | AndOr | Pipeline | Redirect | ArgItem | Files | Word) => true
 
   private val Identifier = "[A-Za-z_][A-Za-z0-9_]*".r
 
@@ -146,50 +138,20 @@ private[compiler] object UnusedVars:
 
   /** The variables in these nodes, and every name that is written in a text of theirs: `eval` or `read` could mean a variable. */
   private def names(nodes: List[Node]): Iterator[Mentioned] = Tree.all(nodes).flatMap:
-    case WordPart.VarRef(name, owner)            => List(Mentioned(name, owner))
-    case ArithExpr.VarRef(name, owner)           => List(Mentioned(name, Some(owner)))
-    case Pipeline.ReadInto(name, owner, _, _, _) => List(Mentioned(name, Some(owner)))
-    case WordPart.Lit(text)                      => written(text)
-    case WordPart.AnsiC(escaped)                 => written(AnsiC.decode(escaped).getOrElse(escaped))
-    case _                                       => Nil
+    case WordPart.Lit(text)      => written(text)
+    case WordPart.AnsiC(escaped) => written(AnsiC.decode(escaped).getOrElse(escaped))
+    case node                    => mentioned(node)
+
+  private def mentioned(node: Node): Iterator[Mentioned] = Tree.variable(node).iterator.map(Mentioned(_, _))
 
   private def written(text: String): Iterator[Mentioned] = Identifier.findAllIn(text).map(Mentioned(_, None))
-
-  /** What a statement holds, apart from statements inside it, which are looked at by themselves. */
-  private def operands(stmt: Stmt): List[Node] = stmt match
-    case Stmt.Run(commands)                       => List(commands)
-    case Stmt.Reassign(_, _, value)               => List(value)
-    case Stmt.ArrayDecl(_, _, items, _)           => items
-    case Stmt.ArrayAppend(_, _, items)            => items
-    case Stmt.ArraySet(_, _, index, value)        => List(index, value)
-    case Stmt.If(branches, _, redirects)          => branches.map(_._1) ::: redirects
-    case Stmt.While(cond, _, redirects)           => cond :: redirects
-    case Stmt.Until(cond, _, redirects)           => cond :: redirects
-    case Stmt.ForIn(_, _, items, _, redirects, _) => items ::: redirects
-    case Stmt.Match(value, _, redirects)          => value :: redirects
-    case Stmt.Subshell(_, redirects)              => redirects
-    case Stmt.Group(_, redirects)                 => redirects
-    case Stmt.Background(commands, _, _)          => List(commands)
-    case Stmt.Wait(pids)                          => pids
-    case Stmt.Shift(count)                        => count.toList
-    case Stmt.SetPositional(args)                 => args
-    case Stmt.ExecRedirects(redirects)            => redirects
-    case Stmt.Exit(code)                          => code.toOption.toList
-    case Stmt.Return(code)                        => code.toOption.toList
-    case _                                        => Nil
-
-  private def changes(stmt: Stmt): Option[Mentioned] = stmt match
-    case Stmt.Reassign(name, owner, _)       => Some(Mentioned(name, owner))
-    case Stmt.SaveLastStatus(name, owner, _) => Some(Mentioned(name, Some(owner)))
-    case Stmt.ExportVar(name, owner)         => Some(Mentioned(name, owner))
-    case _                                   => None
 
   /** What these commands read or run can use any variable, and `set -a` exports all of them. */
   private def readsAnything(node: Node): Boolean = node match
     case Pipeline.Cmd(_, program, args, _) =>
       // Among the arguments too: `env` and its like run another command.
       (ArgItem.Single(program) :: args).flatMap(_.literal).exists(Set("eval", ".", "source", "trap", "set"))
-    case Pipeline.CallExternFn(_, _, _)    => true
-    case Stmt.Source(_) | Stmt.RawSh(_, _) => true
-    case WordPart.RawExpr(_)               => true
-    case _                                 => false
+    case Pipeline.CallExternFn(_, _, _) => true
+    case stmt: Stmt                     => Foreign.foreign(stmt).isDefined
+    case WordPart.RawExpr(_)            => true
+    case _                              => false

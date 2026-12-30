@@ -99,7 +99,7 @@ private[compiler] final class FileLoops(
           })
         case Stmt.TempDir(_, `name`, `scope`)      => Some(true)
         case Pipeline.ReadInto(`name`, _, _, _, _) => Some(false)
-        case Stmt.SaveLastStatus(`name`, _, _)     => Some(false)
+        case stmt: Stmt if gives(stmt, self)       => Some(false)
         case node if changes(node, name)           => Some(false)
         case _                                     => None
       }.toList
@@ -109,6 +109,12 @@ private[compiler] final class FileLoops(
   private def isAbsolute(value: AssignRhs, body: List[Stmt], known: Set[(String, ScopeId)]): Boolean = value match
     case AssignRhs.WordRhs(word, _)     => isAbsolute(word, body, known)
     case AssignRhs.ParseNumRhs(_, _, _) => false
+
+  /** Whether the statement gives the variable a value of which nothing is known here. */
+  private def gives(stmt: Stmt, variable: (String, ScopeId)): Boolean = Effect.of(stmt) match
+    case Effect.Defines(name, scope, _)    => (name, scope) == variable
+    case Effect.Changes(name, Some(scope)) => (name, scope) == variable
+    case _                                 => false
 
   /** Whether a plain command or raw code gives the variable a value. */
   private def changes(node: Node, name: String): Boolean = Invocation.in(node).exists(_.variables.contains(name)) ||

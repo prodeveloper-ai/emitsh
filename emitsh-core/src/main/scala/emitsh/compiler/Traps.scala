@@ -36,10 +36,6 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     if !config.suppressedAudits(AuditRule.TempDirWithoutCleanup) then leftBehind()
 
   private def changesOf(fn: Option[FnDef], node: Node): List[Change] = node match
-    case Stmt.Trap(action, signals) =>
-      List(Change(fn, "onTrap", signals.map(signal => Some(signal.toString)), sets = true, acts = action.nonEmpty))
-    case Stmt.ResetTrap(signals) =>
-      List(Change(fn, "resetTrap", signals.map(signal => Some(signal.toString)), sets = false))
     case cmd: Pipeline.Cmd =>
       Invocation.of(cmd).trap.map(change => Change(fn, "cmd(\"trap\", ...)", change.signals, change.sets, change.acts))
         .toList
@@ -47,6 +43,10 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
       Invocation.in(raw).flatMap(_.trap).map(change =>
         Change(fn, "a trap in unsafeRawSh", change.signals, change.sets, change.acts)
       )
+    case stmt: Stmt => Effect.of(stmt) match
+        case Effect.ChangesTraps(call, signals, sets, acts) =>
+          List(Change(fn, call, signals.map(signal => Some(signal.toString)), sets, acts))
+        case _ => Nil
     case _ => Nil
 
   /** The shell that reads a library has traps of its own, and a library does not know them. */
@@ -181,7 +181,7 @@ private[compiler] final class Traps(script: LinkedScript, config: CompileConfig,
     */
   private def interrupted(): Unit =
     val waits = bodies.flatMap((_, body) => Tree.all(body)).collectFirst:
-      case Stmt.Wait(_)                                                => "waits for a job"
+      case stmt: Stmt if Effect.of(stmt) == Effect.Waits               => "waits for a job"
       case Pipeline.ReadInto(_, _, _, _, _)                            => "reads lines"
       case node if Invocation.in(node).exists(_.name.contains("wait")) => "waits for a job"
       case node if Invocation.in(node).exists(_.name.contains("read")) => "reads lines"
@@ -323,14 +323,16 @@ private[compiler] object Runs:
     val found = List.newBuilder[Node]
     @tailrec
     def walk(left: List[Node], copies: List[List[Node]]): List[List[Node]] = left match
-      case Nil                                      => copies.reverse
-      case Stmt.Subshell(inside, redirects) :: rest => walk(redirects ::: rest, inside :: copies)
+      case Nil                                                      => copies.reverse
+      case (stmt: Stmt) :: rest if Tree.parts(stmt).inCopy.nonEmpty =>
+        val parts = Tree.parts(stmt)
+        walk(parts.once ::: parts.repeated ::: rest, parts.inCopy :: copies)
       case (pipe: Pipeline.Pipe) :: rest            => walk(rest, Tree.children(pipe).map(List(_)).reverse ::: copies)
-      case (job: Stmt.Background) :: rest           => walk(rest, Tree.children(job) :: copies)
       case (capture: WordPart.Capture) :: rest      => walk(rest, Tree.children(capture) :: copies)
       case Redirect.ProcSubIn(_, commands) :: rest  => walk(rest, List(commands) :: copies)
       case Redirect.ProcSubOut(_, commands) :: rest => walk(rest, List(commands) :: copies)
-      case node :: rest                             =>
+      // A statement says itself what it runs in a copy, and nothing else than the above does so.
+      case node :: rest =>
         found += node
         walk(Tree.children(node) ::: rest, copies)
     val copies = walk(body, Nil)
@@ -341,15 +343,13 @@ private[compiler] object Runs:
     def repeated(nodes: List[Node]) = nodes.map(node => site.copy(node = node, repeats = true))
     def copied(nodes: List[Node])   = nodes.map(node => site.copy(node = node, inCopy = true))
     site.node match
-      case Stmt.While(cond, body, redirects)           => repeated(cond :: body) ::: as(redirects)
-      case Stmt.Until(cond, body, redirects)           => repeated(cond :: body) ::: as(redirects)
-      case Stmt.ForIn(_, _, items, body, redirects, _) => as(items) ::: repeated(body) ::: as(redirects)
-      case Stmt.Trap(action, _)                        => repeated(action)
-      case Stmt.Subshell(body, redirects)              => copied(body) ::: as(redirects)
-      case node @ (Stmt.Background(_, _, _) | Pipeline.Pipe(_, _) | WordPart.Capture(_, _)) =>
-        copied(Tree.children(node))
+      case stmt: Stmt =>
+        val parts = Tree.parts(stmt)
+        as(parts.once) ::: repeated(parts.repeated) ::: copied(parts.inCopy)
+      case node @ (Pipeline.Pipe(_, _) | WordPart.Capture(_, _))         => copied(Tree.children(node))
       case node @ (Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _)) => copied(Tree.children(node))
-      case node                                                          => as(Tree.children(node))
+      // Nothing else in a statement runs in a copy or again.
+      case node => as(Tree.children(node))
 
   def of(script: LinkedScript): Runs =
     val counts = mutable.Map.empty[String, Int].withDefaultValue(0)

@@ -395,6 +395,11 @@ class TrapChecksSuite extends AnyFunSuite:
     for end <- List[Body](sh(trueCmd), when(yes)(exit(1)), matchOn(arg[Str](1))(caseOf(glob("a*"))(exit(1)))) do
       assert(marks(end))
 
+  test("AR-8: a value that may not be set is noticed inside an expansion too"):
+    def marks(word: Expr[Str]) = accepted { val tmp = mktempDir("a"); sh(echo(tmp, word)) }.contains("_emitsh_ended")
+    val value = envVar[Str]("GIVEN")
+    assert(marks(value) && marks(value.stripSuffix(glob("*.a"))) && !marks(value.orDefault("x")))
+
   test("CR-5, FR-29: a library gets no checks at the start, and a script gets none unasked"):
     val guards = CompileConfig(emitCommandGuard = true, emitCapabilityGuard = true)
     assert(!HostAssert.assertCompiles(mk.library(f(sh(cmd("git")))), guards).contains("missing"))

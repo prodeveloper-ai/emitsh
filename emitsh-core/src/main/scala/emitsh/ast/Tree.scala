@@ -111,23 +111,56 @@ private[emitsh] object Tree:
   }.toList
 
   /** The names of the variables that these statements define as numbers, and of the arrays of numbers. */
-  def numbers(stmts: List[Stmt]): Set[String] = all(stmts).collect {
-    case Stmt.Assign(name, _, _, true)      => name
-    case Stmt.ArrayDecl(name, _, _, true)   => name
-    case Stmt.SaveLastStatus(name, _, true) => name
-    case Stmt.ForIn(name, _, _, _, _, true) => name
-    case Stmt.Background(_, name, _)        => name
+  def numbers(stmts: List[Stmt]): Set[String] = Effect.all(stmts).collect {
+    case Effect.Defines(name, _, true) => name
   }.toSet
 
   /** The variables that these statements define, and the scope that each belongs to. */
-  def definitions(stmts: List[Stmt]): List[(String, ScopeId)] = all(stmts).collect {
-    case Stmt.Assign(name, scopeId, _, _)         => (name, scopeId)
-    case Stmt.ArrayDecl(name, scopeId, _, _)      => (name, scopeId)
-    case Stmt.SaveLastStatus(name, scopeId, true) => (name, scopeId)
-    case Stmt.ForIn(name, scopeId, _, _, _, _)    => (name, scopeId)
-    case Stmt.Background(_, name, scopeId)        => (name, scopeId)
-    case Stmt.TempDir(_, name, scopeId)           => (name, scopeId)
+  def definitions(stmts: List[Stmt]): List[(String, ScopeId)] = Effect.all(stmts).collect {
+    case Effect.Defines(name, scopeId, _) => (name, scopeId)
   }.toList
+
+  /** The variable that a node itself reads, changes or exports, with its owner, or without one if it is of the environment. The
+    * variables that a statement defines are in [[definitions]].
+    */
+  def variable(node: Node): Option[(String, Option[ScopeId])] = node match
+    case WordPart.VarRef(name, owner)            => Some((name, owner))
+    case WordPart.ArrayElem(name, owner, _)      => Some((name, Some(owner)))
+    case WordPart.ArrayLen(name, owner)          => Some((name, Some(owner)))
+    case ArithExpr.VarRef(name, owner)           => Some((name, Some(owner)))
+    case ArgItem.AllArray(name, owner)           => Some((name, Some(owner)))
+    case Pipeline.ReadInto(name, owner, _, _, _) => Some((name, Some(owner)))
+    case stmt: Stmt                              => Effect.of(stmt) match
+        case Effect.Changes(name, owner) => Some((name, owner))
+        case Effect.Exports(name, owner) => Some((name, owner))
+        case _                           => None
+    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.FnName(_) | WordPart.BashSource0 => None
+    case WordPart.SpecialParam(_, _) | WordPart.ParamExpand(_, _)                        => None
+    case WordPart.Capture(_, _) | WordPart.Arith(_) | WordPart.RawExpr(_)                => None
+    case ArithExpr.BinOp(_, _, _) | ArithExpr.Expand(_)                                  => None
+    case ArithExpr.Lit(_) | ArithExpr.SpecialParam(_, _)                                 => None
+    case ArgItem.Single(_) | ArgItem.AllPositional                                       => None
+    case Pipeline.Cmd(_, _, _, _) | Pipeline.Pipe(_, _)                                  => None
+    case Pipeline.CallFn(_, _, _) | Pipeline.CallExternFn(_, _, _)                       => None
+    case _: (AssignRhs | NumFallback | Cond | AndOr | Redirect | Files | Word)           => None
+
+  /** What a statement holds, by how the shell comes to it: itself and at most once, again and again, or in a copy of itself. */
+  final case class Parts(once: List[Node], repeated: List[Node] = Nil, inCopy: List[Node] = Nil)
+
+  def parts(stmt: Stmt): Parts = stmt match
+    case Stmt.While(cond, body, redirects)           => Parts(redirects, repeated = cond :: body)
+    case Stmt.Until(cond, body, redirects)           => Parts(redirects, repeated = cond :: body)
+    case Stmt.ForIn(_, _, items, body, redirects, _) => Parts(items ::: redirects, repeated = body)
+    // A signal can come more than once.
+    case Stmt.Trap(action, _)            => Parts(Nil, repeated = action)
+    case Stmt.Subshell(body, redirects)  => Parts(redirects, inCopy = body)
+    case Stmt.Background(commands, _, _) => Parts(Nil, inCopy = List(commands))
+    case Stmt.Run(_) | Stmt.Assign(_, _, _, _) | Stmt.Reassign(_, _, _) | Stmt.If(_, _, _) | Stmt.Match(_, _, _) |
+        Stmt.Group(_, _) | Stmt.ArrayDecl(_, _, _, _) | Stmt.ArrayAppend(_, _, _) | Stmt.ArraySet(_, _, _, _) |
+        Stmt.SaveLastStatus(_, _, _) | Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) | Stmt.Wait(_) | Stmt.Shift(_) |
+        Stmt.SetPositional(_) | Stmt.ExecRedirects(_) | Stmt.TempDir(_, _, _) | Stmt.Source(_) | Stmt.RawSh(_, _) |
+        Stmt.ResetTrap(_) | Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) | Stmt.Return(_) =>
+      Parts(children(stmt))
 
   /** Where the shell surely leaves these statements, so that nothing after them runs: at one of these `exit`, `returnCode`,
     * `breakLoop` or `continueLoop`. It is empty if the shell can come to what follows. A subshell and a loop let it go on, and so

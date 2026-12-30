@@ -119,7 +119,10 @@ private[compiler] final class Foreign(
     case Stmt.Source(path) =>
       val after = nodes(List(path), before)
       foreign(stmt, rawFunctions).fold(after)(all(after, _, withParams = true))
-    case other => nodes(Tree.children(other), before)
+    case Stmt.Run(_) | Stmt.ArrayAppend(_, _, _) | Stmt.ArraySet(_, _, _, _) | Stmt.ExportVar(_, _) | Stmt.UnsetEnv(_) |
+        Stmt.Wait(_) | Stmt.Shift(_) | Stmt.SetPositional(_) | Stmt.ExecRedirects(_) | Stmt.TempDir(_, _, _) |
+        Stmt.ResetTrap(_) =>
+      nodes(Tree.children(stmt), before)
 
   /** The body can run again with what it has left behind, so this looks at it until nothing new is in doubt. */
   private def loop(cond: List[Node], name: Option[String], body: List[Stmt], before: Doubts): Doubts =
@@ -189,13 +192,11 @@ private[compiler] final class Foreign(
 
   private def read(node: Node, doubts: Doubts): Unit =
     val number = node match
-      case WordPart.VarRef(name, Some(_))         => Some(Number.Variable(name))
-      case ArithExpr.VarRef(name, _)              => Some(Number.Variable(name))
-      case WordPart.ArrayElem(name, _, _)         => Some(Number.Variable(name))
-      case ArgItem.AllArray(name, _)              => Some(Number.Variable(name))
       case WordPart.SpecialParam(symbol, Some(_)) => Some(Number.Param(symbol))
       case ArithExpr.SpecialParam(symbol, _)      => Some(Number.Param(symbol))
-      case _                                      => None
+      // The length is a number whatever the elements are, and a new line in a variable is a new value.
+      case WordPart.ArrayLen(_, _) | Pipeline.ReadInto(_, _, _, _, _) => None
+      case _ => Tree.variable(node).collect { case (name, Some(_)) => Number.Variable(name) }
     for found <- number; what <- doubts.get(found) do
       val end          = if function.isEmpty then "exit(1)" else "returnCode(1)"
       val (name, hint) = found match
@@ -272,8 +273,9 @@ private[compiler] object Foreign:
 
   /** What a node runs in the shell itself that emitsh has not written and knows nothing about. */
   def foreign(node: Node, rawFunctions: Set[String] = Set.empty): Option[String] = node match
-    case Stmt.Source(_)                                   => Some("source")
-    case Stmt.RawSh(_, _)                                 => Some("unsafeRawSh")
+    case stmt: Stmt => Effect.of(stmt) match
+        case Effect.RunsForeign(call) => Some(call)
+        case _                        => None
     case Pipeline.CallExternFn(name, _, _)                => Some(s"the function \"$name\"")
     case WordPart.RawExpr(text) if RawShell.assigns(text) => Some("unsafeRawExpr")
     case cmd: Pipeline.Cmd                                =>

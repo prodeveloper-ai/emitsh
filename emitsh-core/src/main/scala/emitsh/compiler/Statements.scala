@@ -74,19 +74,16 @@ private[compiler] final class Statements(
     // The variable holds a text while it is checked. The first value of a variable is checked before there can be a trap that
     // reads it, except in a loop, which comes there again, and in a function, which can be called again.
     val inLoops = Tree.all(body).flatMap:
-      case Stmt.While(_, inside, _)          => inside
-      case Stmt.Until(_, inside, _)          => inside
-      case Stmt.ForIn(_, _, _, inside, _, _) => inside
-      case _                                 => Nil
+      case Stmt.Trap(_, _) => Nil
+      case stmt: Stmt      => Tree.parts(stmt).repeated
+      case _               => Nil
     val checked = Tree.all(body).collect { case Stmt.Reassign(name, _, _: AssignRhs.ParseNumRhs) => name }.toSet ++
       Tree.all(if function.isEmpty then inLoops.toList else body).collect {
         case Stmt.Assign(name, _, _: AssignRhs.ParseNumRhs, _) => name
       }
     for case Stmt.Trap(action, _) <- Tree.all(body) do
       val nodes = Tree.all(action).toList
-      val read  = nodes.collect:
-        case WordPart.VarRef(name, _)  => name
-        case ArithExpr.VarRef(name, _) => name
+      val read  = nodes.collect { case part: (WordPart | ArithExpr) => part }.flatMap(Tree.variable(_)).map(_._1)
       if function.exists(Transform.hasLocal) then localsIn(nodes)
       for name <- read.distinct if checked(name) do
         error(
@@ -117,19 +114,9 @@ private[compiler] final class Statements(
   /** The variables of a function of Bash end with its call, and a trap that it sets runs when the call has long ended. */
   private def localsIn(action: List[Node]): Unit =
     val own  = function.toList.flatMap(fn => Tree.definitions(fn.body))
-    val used = action.collectFirst:
-      case WordPart.VarRef(name, Some(owner)) if own.contains((name, owner))      => name
-      case ArithExpr.VarRef(name, owner) if own.contains((name, owner))           => name
-      case WordPart.ArrayElem(name, owner, _) if own.contains((name, owner))      => name
-      case WordPart.ArrayLen(name, owner) if own.contains((name, owner))          => name
-      case ArgItem.AllArray(name, owner) if own.contains((name, owner))           => name
-      case Pipeline.ReadInto(name, owner, _, _, _) if own.contains((name, owner)) => name
-      case stmt: Stmt if Tree.definitions(List(stmt)).nonEmpty                => Tree.definitions(List(stmt)).head._1
-      case Stmt.Reassign(name, Some(owner), _) if own.contains((name, owner)) => name
-      case Stmt.SaveLastStatus(name, owner, _) if own.contains((name, owner)) => name
-      case Stmt.ArrayAppend(name, owner, _) if own.contains((name, owner))    => name
-      case Stmt.ArraySet(name, owner, _, _) if own.contains((name, owner))    => name
-      case Stmt.ExportVar(name, Some(owner)) if own.contains((name, owner))   => name
+    val used = Effect.all(action).collectFirst { case Effect.Defines(name, _, _) => name }.orElse:
+      action.flatMap(Tree.variable(_)).collectFirst:
+        case (name, Some(owner)) if own.contains((name, owner)) => name
     for name <- used do
       error(
         ErrorCode.CrossScopeVarLeak,
@@ -150,9 +137,11 @@ private[compiler] final class Statements(
           "the variable of the function.",
       )
 
-  private def moves(body: List[Stmt]): Option[String] = Tree.all(body).collectFirst:
-    case Stmt.Shift(_)         => "shift"
-    case Stmt.SetPositional(_) => "setArgs"
+  private def moves(body: List[Stmt]): Option[String] =
+    val own = Effect.all(body).collectFirst { case Effect.MovesArguments(call) => call }
+    own.orElse(Tree.all(body).collectFirst(rawMove))
+
+  private val rawMove: PartialFunction[Node, String] =
     case raw: Stmt.RawSh
         if Invocation.in(raw).exists(c =>
           c.name.contains("shift") || c.name.contains("set") && setsArguments(c.args)
@@ -378,13 +367,7 @@ private[compiler] final class Statements(
 
   /** What holds at the start of every turn of a loop with these statements. */
   private def turn(repeated: List[Stmt], before: State): State =
-    val again = Tree.all(repeated).collect:
-      case Stmt.Assign(name, _, _, _)         => name
-      case Stmt.ArrayDecl(name, _, _, _)      => name
-      case Stmt.SaveLastStatus(name, _, true) => name
-      case Stmt.Background(_, name, _)        => name
-      case Stmt.ForIn(name, _, _, _, _, _)    => name
-      case Stmt.TempDir(_, name, _)           => name
+    val again = Tree.definitions(repeated).map(_._1)
     before.copy(loops = before.loops + 1, repeated = before.repeated ++ again)
 
   /** `break` and `continue` leave as many loops as `levels` says, `continue` all but the body of the last. */
@@ -517,12 +500,7 @@ private[compiler] final class Statements(
         for (stages, fn) <- hiding(capture.andOr) do hiddenFailure(stages, fn, "this capture", "a capture")
       // The capture turns pipefail off, also for the functions that it calls, which can count on it.
       else if !hidesPipes && capture.status == PipeStatus.Last then withoutPipefail(capture.andOr)
-    case WordPart.ArrayElem(name, owner, _)                                          => read(name, Some(owner), before)
-    case WordPart.ArrayLen(name, owner)                                              => read(name, Some(owner), before)
-    case ArgItem.AllArray(name, owner)                                               => read(name, Some(owner), before)
     case Pipeline.ReadInto(name, owner, _, _, _)                                     => use(name, owner, before)
-    case WordPart.VarRef(name, owner)                                                => read(name, owner, before)
-    case ArithExpr.VarRef(name, owner)                                               => read(name, Some(owner), before)
     case WordPart.ParamExpand(WordPart.VarRef(name, None), ParamOp.AssignDefault(_)) => change(name, before)
     case WordPart.SpecialParam(symbol, Some(owner))                                  => parameter(symbol, owner)
     case ArithExpr.SpecialParam(symbol, Some(owner))                                 => parameter(symbol, owner)
@@ -532,7 +510,7 @@ private[compiler] final class Statements(
         case Redirect.ProcSubIn(_, commands)  => processSubstitution(commands)
         case Redirect.ProcSubOut(_, commands) => processSubstitution(commands)
         case _                                => ()
-    case _ => ()
+    case _ => for (name, owner) <- Tree.variable(node) do read(name, owner, before)
 
   private def parameter(symbol: String, owner: ScopeId): Unit =
     if !function.exists(_.scopeId == owner) then
@@ -594,10 +572,12 @@ private[compiler] final class Statements(
     val called = functions.reachable(Tree.all(List(commands)).collect { case Pipeline.CallFn(fn, _, _) => fn }.toList)
     val nodes  = commands :: called.flatMap(_.body)
     Startup.canStop(nodes, nounset = true) || Tree.all(nodes).exists:
-      case Stmt.Exit(_)      => true
-      case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "exec"))
-      case Pipeline.CallExternFn(_, _, _) | Stmt.RawSh(_, _) | Stmt.Source(_) => true
-      case _                                                                  => false
+      case cmd: Pipeline.Cmd              => Invocation.of(cmd).name.exists(Set("exit", "exec"))
+      case Pipeline.CallExternFn(_, _, _) => true
+      case stmt: Stmt                     => Effect.of(stmt) match
+          case Effect.EndsShell | Effect.RunsForeign(_) => true
+          case _                                        => false
+      case _ => false
 
   private def ignoresFailure(commands: AndOr): Boolean = commands match
     case AndOr.Or(_, AndOr.Single(Pipeline.Cmd(Nil, program, Nil, Nil))) => program == OwnCommand.True.word
@@ -762,9 +742,15 @@ private[compiler] final class Statements(
     case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0   => true
     case WordPart.RawExpr(_)                                  => true
     // The author has accepted a failure in it.
-    case WordPart.Capture(_, _)                             => false
-    case division: ArithExpr.BinOp if isUncertain(division) => true
-    case _                                                  => Tree.children(node).exists(maybeNoValue)
+    case WordPart.Capture(_, _)                                                                      => false
+    case division: ArithExpr.BinOp if isUncertain(division)                                          => true
+    case WordPart.VarRef(_, Some(_)) | WordPart.ArrayLen(_, _) | WordPart.Lit(_) | WordPart.AnsiC(_) => false
+    case WordPart.FnName(_)                                                                          => false
+    case WordPart.ParamExpand(_, ParamOp.Strip(_, _, _) | ParamOp.Length) | WordPart.Arith(_)        =>
+      Tree.children(node).exists(maybeNoValue)
+    case _: (Stmt | AssignRhs | NumFallback | Cond | AndOr | Pipeline | Redirect | ArgItem | Files | Word |
+          ArithExpr) =>
+      Tree.children(node).exists(maybeNoValue)
 
   private def redirection(redirect: Redirect): Unit =
     val fds = redirect match

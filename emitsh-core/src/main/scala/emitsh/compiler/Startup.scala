@@ -91,15 +91,15 @@ private[compiler] object Startup:
   /** Whether these statements give this variable of the shell another value, as far as the compiler can see. */
   def changes(variable: String, stmts: List[Stmt]): Boolean =
     Tree.definitions(stmts).exists(_._1 == variable) || Tree.all(stmts).exists:
-      case Stmt.Reassign(name, _, _)                                                => name == variable
-      case Stmt.UnsetEnv(name)                                                      => name == variable
-      case Stmt.SaveLastStatus(name, _, _)                                          => name == variable
       case Pipeline.ReadInto(name, _, _, _, _)                                      => name == variable
       case WordPart.ParamExpand(WordPart.VarRef(name, _), ParamOp.AssignDefault(_)) => name == variable
       case cmd: Pipeline.Cmd      => Invocation.of(cmd).variables.contains(variable)
       case Stmt.RawSh(snippet, _) =>
         val raw = RawShell.statements(snippet)
         raw.assigned(variable) || raw.invocations.exists(_.variables.contains(variable))
+      case stmt: Stmt => Effect.of(stmt) match
+          case Effect.Changes(name, _) => name == variable
+          case _                       => false
       case WordPart.RawExpr(snippet) => RawShell.assigns(snippet) && snippet.contains(variable)
       case _                         => false
 
@@ -178,22 +178,33 @@ private[compiler] object Startup:
   def marksEnd(code: Hygienic, config: CompileConfig): Boolean =
     code.tempDirs.nonEmpty && canStop(code.bodies.flatten, config.protectiveOptions.nounset) &&
       !Tree.all(code.bodies.flatten).exists:
-        case cmd: Pipeline.Cmd => Invocation.of(cmd).name.exists(Set("exit", "eval", ".", "source"))
-        case Stmt.RawSh(_, _) | Stmt.Source(_) | Pipeline.CallExternFn(_, _, _) => true
-        case _                                                                  => false
+        case cmd: Pipeline.Cmd                    => Invocation.of(cmd).name.exists(Set("exit", "eval", ".", "source"))
+        case node: (Stmt | Pipeline.CallExternFn) => Foreign.foreign(node).isDefined
+        case _                                    => false
 
   /** Whether the shell can stop at a value that is not there, and not in a copy of itself, which ends with a status that counts. */
   @tailrec
   def canStop(left: List[Node], nounset: Boolean): Boolean = left match
-    case Nil                                                                                              => false
-    case WordPart.VarRef(_, None) :: _ if nounset                                                         => true
-    case WordPart.SpecialParam(symbol, None) :: _ if nounset && symbol != "0" && symbol.forall(_.isDigit) => true
-    case (WordPart.ArrayElem(_, _, _) | WordPart.BashSource0) :: _ if nounset                             => true
-    case WordPart.RawExpr(_) :: _                                                                         => true
-    case WordPart.ParamExpand(_, ParamOp.OrFail(_)) :: _                                                  => true
-    case WordPart.ParamExpand(_, ParamOp.Default(_, word)) :: rest      => canStop(word :: rest, nounset)
-    case WordPart.ParamExpand(_, ParamOp.AssignDefault(word)) :: rest   => canStop(word :: rest, nounset)
-    case WordPart.ParamExpand(_, ParamOp.Alt(word)) :: rest             => canStop(word :: rest, nounset)
-    case WordPart.Capture(_, _) :: rest                                 => canStop(rest, nounset)
+    case Nil                      => false
+    case (part: WordPart) :: rest => unlessStopped(part, nounset) match
+        case Some(inside) => canStop(inside ::: rest, nounset)
+        case None         => true
     case (Redirect.ProcSubIn(_, _) | Redirect.ProcSubOut(_, _)) :: rest => canStop(rest, nounset)
     case node :: rest => canStop(Tree.children(node) ::: rest, nounset)
+
+  /** What to look at inside this part of a word, and None if the shell can stop at the part itself. */
+  private def unlessStopped(part: WordPart, nounset: Boolean): Option[List[Node]] = part match
+    case WordPart.VarRef(_, None)                                                         => Option.when(!nounset)(Nil)
+    case WordPart.SpecialParam(symbol, None) if symbol != "0" && symbol.forall(_.isDigit) => Option.when(!nounset)(Nil)
+    case WordPart.ArrayElem(_, _, _) | WordPart.BashSource0 => Option.when(!nounset)(Tree.children(part))
+    case WordPart.RawExpr(_)                                => None
+    case WordPart.ParamExpand(_, op)                        => op match
+        case ParamOp.OrFail(_)                       => None
+        case ParamOp.Default(_, word)                => Some(List(word))
+        case ParamOp.AssignDefault(word)             => Some(List(word))
+        case ParamOp.Alt(word)                       => Some(List(word))
+        case ParamOp.Strip(_, _, _) | ParamOp.Length => Some(Tree.children(part))
+    case WordPart.Capture(_, _)                                                              => Some(Nil)
+    case WordPart.VarRef(_, Some(_)) | WordPart.SpecialParam(_, _) | WordPart.ArrayLen(_, _) => Some(Nil)
+    case WordPart.Lit(_) | WordPart.AnsiC(_) | WordPart.FnName(_)                            => Some(Nil)
+    case WordPart.Arith(_) => Some(Tree.children(part))

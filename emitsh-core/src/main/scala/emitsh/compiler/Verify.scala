@@ -148,7 +148,27 @@ private[compiler] object Verify:
     case Stmt.ArrayDecl(name, _, _, _)                        => Some(s"the array \"$name\"")
     case Stmt.ArrayAppend(name, _, _)                         => Some(s"the array \"$name\"")
     case Stmt.ArraySet(name, _, _, _)                         => Some(s"the array \"$name\"")
-    case _                                                    => None
+    // Every shell has these. A new kind of Bash belongs above.
+    case Stmt.Run(_) | Stmt.Assign(_, _, _, _) | Stmt.Reassign(_, _, _) | Stmt.If(_, _, _) | Stmt.Match(_, _, _) |
+        Stmt.While(_, _, _) | Stmt.Until(_, _, _) | Stmt.ForIn(
+          _, _, _, _, _, _
+        ) | Stmt.Group(_, _) | Stmt.Subshell(_, _) |
+        Stmt.SaveLastStatus(_, _, _) | Stmt.ExportVar(
+          _,
+          _
+        ) | Stmt.UnsetEnv(_) | Stmt.Background(_, _, _) | Stmt.Wait(_) |
+        Stmt.Shift(_) | Stmt.SetPositional(_) | Stmt.ExecRedirects(_) | Stmt.TempDir(_, _, _) | Stmt.Source(_) |
+        Stmt.RawSh(_, _) | Stmt.Trap(_, _) | Stmt.ResetTrap(_) | Stmt.Break(_) | Stmt.Continue(_) | Stmt.Exit(_) |
+        Stmt.Return(_) => None
+    case WordPart.Lit(_) | WordPart.VarRef(_, _) | WordPart.SpecialParam(_, _) | WordPart.ParamExpand(_, _) |
+        WordPart.Arith(_) | WordPart.Capture(_, _) | WordPart.FnName(_) | WordPart.RawExpr(_) => None
+    case Pipeline.Cmd(_, _, _, _) | Pipeline.ReadInto(_, _, _, false, _) | Pipeline.Pipe(_, _)          => None
+    case Pipeline.CallFn(_, _, _) | Pipeline.CallExternFn(_, _, _)                                      => None
+    case Redirect.ToFile(_, _, _) | Redirect.FromFile(_, _) | Redirect.Dup(_, _, _) | Redirect.Close(_) => None
+    case Redirect.HereDoc(_, _, _) | ArgItem.Single(_) | ArgItem.AllPositional                          => None
+    case Cond.FileTest(_, _) | Cond.StrTest(_, _) | Cond.StrCmp(_, _, _) | Cond.NumCmp(_, _, _)         => None
+    case Cond.Succeeds(_) | Cond.Not(_) | Cond.And(_, _) | Cond.Or(_, _)                                => None
+    case _: (AssignRhs | NumFallback | AndOr | Files | Word | ArithExpr)                                => None
 
   /** `local x=$(...)` has the status of `local`. emitsh writes the two apart, and a plain command must not join them again. */
   private def masked(script: LinkedScript, errors: ListBuffer[ScriptError]): Unit =
@@ -326,7 +346,7 @@ private final class Names(
     */
   private def hidden(user: Option[FnDef], body: List[Stmt]): Unit =
     val used = Tree.all(body).collect { case Stmt.Trap(action, _) => action }.flatMap(action =>
-      Tree.definitions(action).map(_._1) ::: Tree.all(action).flatMap(named).toList
+      Tree.definitions(action).map(_._1) ::: Tree.all(action).flatMap(Tree.variable(_)).map(_._1).toList
     )
     // One that the function itself has is refused as such.
     val own = user.toSet.flatMap(fn => Tree.definitions(fn.body).map(_._1))
@@ -337,27 +357,11 @@ private final class Names(
         "Choose another name for one of them.",
       )
 
-  /** The variable that a node reads or changes. */
-  private def named(node: Node): Option[String] = node match
-    case WordPart.VarRef(name, _)            => Some(name)
-    case ArithExpr.VarRef(name, _)           => Some(name)
-    case WordPart.ArrayElem(name, _, _)      => Some(name)
-    case WordPart.ArrayLen(name, _)          => Some(name)
-    case ArgItem.AllArray(name, _)           => Some(name)
-    case Pipeline.ReadInto(name, _, _, _, _) => Some(name)
-    case Stmt.Reassign(name, _, _)           => Some(name)
-    case Stmt.SaveLastStatus(name, _, _)     => Some(name)
-    case Stmt.ArrayAppend(name, _, _)        => Some(name)
-    case Stmt.ArraySet(name, _, _, _)        => Some(name)
-    case Stmt.ExportVar(name, _)             => Some(name)
-    case Stmt.UnsetEnv(name)                 => Some(name)
-    case _                                   => None
-
   /** A variable that is exported stays so for a `local` of the same name, and the programs that the function starts get that one. */
   private def passedOn(): Unit =
     for
       (user, body) <- (None, script.main) :: script.functions.map(f => (Some(f.fn), f.body))
-      (name, of)   <- Tree.all(body).collect { case Stmt.ExportVar(name, of) => (name, of) }.toList.distinct
+      (name, of)   <- Effect.all(body).collect { case Effect.Exports(name, of) => (name, of) }.toList.distinct
       owner        <- locals.find(_.name == name)
       if !(of.isDefined && user.isDefined)
     do
@@ -579,7 +583,7 @@ private final class Names(
   private def exported(fn: Option[FnDef]): Unit =
     for f <- fn if !Transform.hasLocal(f) do
       val own = Tree.definitions(f.body).toSet
-      for case Stmt.ExportVar(name, Some(scope)) <- Tree.all(f.body) if own((name, scope)) do
+      for case Effect.Exports(name, Some(scope)) <- Effect.all(f.body) if own((name, scope)) do
         collision(
           fn,
           s"exportVar would pass \"$name\" on as ${Transform.nameOf(f, name)}, because the variables of a function get names of their own",
@@ -589,11 +593,7 @@ private final class Names(
 
   /** A variable of the environment that is one of the script or of a function: it would hold the value of that. */
   private def environment(user: Option[FnDef], body: List[Stmt]): Unit =
-    val names = Tree.all(body).collect:
-      case WordPart.VarRef(name, None)  => name
-      case Stmt.Reassign(name, None, _) => name
-      case Stmt.ExportVar(name, None)   => name
-      case Stmt.UnsetEnv(name)          => name
+    val names = Tree.all(body).flatMap(Tree.variable(_)).collect { case (name, None) => name }
     for
       name  <- names.toList.distinct
       owner <- definers.getOrElse(name, Nil) ::: hiding(name, user, inTrap = false).toList

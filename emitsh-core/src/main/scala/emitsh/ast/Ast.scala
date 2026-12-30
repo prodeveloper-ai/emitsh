@@ -46,7 +46,6 @@ private[emitsh] enum CasePattern:
   case Glob(pattern: String)
   case Literal(value: String)
 
-/** What a shell word is made of. */
 /** What the author of a capture expects of the pipes in it. */
 private[emitsh] enum PipeStatus:
   /** A failure of any command counts. */
@@ -58,6 +57,7 @@ private[emitsh] enum PipeStatus:
   /** None is asked for: the shell may pass over a failure. */
   case Unasked
 
+/** What a shell word is made of. */
 private[emitsh] enum WordPart:
   case Lit(value: String)
 

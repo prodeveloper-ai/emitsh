@@ -1783,11 +1783,13 @@ so the tests that could remove a wrong folder run there without a container:
   `BASH_VERSINFO` guard) requires only:
   1. Adding `Target.Bash44` entrypoints and `(using Builder[Bash44, Capability])`
      operations (no new `ShFn` variance machinery is needed because `Bash44 <: Bash32`).
-  2. Adding the new cases to internal `Ast.Stmt`/`Ast.WordPart` enums. The Scala
-     compiler points to every `match` that lists all cases, such as those of `Tree`,
-     `Rewrite`, `Statements` and `Render`. It is silent where a `match` or `collect`
-     ends with a default, as in `UnusedVars`, `Names`, `Runs`, `Foreign` and
-     `Verify.ofBash`; these are read by hand.
+  2. Adding the new cases to internal `Ast.Stmt`/`Ast.WordPart` enums. For a new
+     `Stmt` the Scala compiler points to every place that has to know it, because the
+     checks ask `Effect.of` what a statement does and `Tree.parts` how the shell comes
+     to what it holds, and both list all kinds. Where a `match` still ends with a
+     default, a kind that it does not know gets the stricter answer or is only looked
+     into. For a new `WordPart` this holds where a value can be read, can be missing,
+     or needs Bash.
   3. Adding the `bash:4.4` CI container leg (`VR-4`).
 - **Deliberate Refusal Registry (`NFR-5`):** Maintained at `docs/refusals.md`,
   recording `POSIX.1-2024` (deferred), `getopts` (deferred),
