@@ -376,6 +376,11 @@ class FunctionChecksSuite extends AnyFunSuite:
       val errors = HostAssert.assertFailsWith(unit, strict, UnusedPureVar)
       assert(errors.map(e => (e.context, e.message)) == List(("fn:f", "nothing uses the variable \"x\"")))
     HostAssert.assertCompiles(posix(sh(fn("f") { val x = define("x", 1); sh(echo(x)) }())), strict)
+    // unsetEnv takes the variable of the environment away and reads nothing.
+    val foo    = Target.Bash32.shFn0[Str]("f") { define("foo", "a"); sh(trueCmd) }
+    val unsets = Target.Bash32.script { unsetEnv(envVar[Str]("foo")); sh(foo()) }
+    HostAssert.assertFailsWith(unsets, strict, UnusedPureVar)
+    assert(!HostAssert.assertCompiles(unsets).contains("foo=a"))
     // The parameter belongs to how the function is called.
     val more = Target.Posix2017.shFnVarargs1[Str, Str]("f")(_ => sh(cmd("x", allArgs)))
     HostAssert.assertCompiles(posix(sh(more("a"))), strict)

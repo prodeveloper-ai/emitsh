@@ -27,6 +27,8 @@ private[compiler] object UnusedVars:
         case Stmt.Assign(name, scope, value, _) if !removable.contains((name, scope)) => names(List(value)).foreach(use)
         case Stmt.Assign(_, _, _, _)                                                  => ()
         // The value of a variable is part of its assignment, which is looked at above.
+        // What it takes away needs no value before.
+        case Stmt.UnsetEnv(_) => ()
         // The statements inside it are looked at by themselves.
         case stmt: Stmt =>
           (mentioned(stmt) ++ names(Tree.children(stmt).filterNot(_.isInstanceOf[Stmt]))).foreach(use)
