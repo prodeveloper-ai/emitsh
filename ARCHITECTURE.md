@@ -6,7 +6,7 @@ model, compiler pipeline, macro boundaries, and verification harness for
 capabilities), designed to satisfy `REQUIREMENTS.md` and `VISION.md`.
 
 It describes version 1 as it will be. Parts of it are not built yet: `PLAN.md`
-says which milestone brings what, and `README.md` which of them are done.
+says which milestone brings what.
 
 ---
 
@@ -31,7 +31,8 @@ requirement):
    exposing strictly immutable ASTs and pure `Either` results at API boundaries.
 4. **Explicit Dependencies Over Ambient Magic:** Target selection and capability
    opt-ins are always explicit values in user code, with no silent default
-   targets (`PR-1`) and no global `given Conversion`s. Library `Namespace`
+   targets (`PR-1`) and no `given Conversion` that converts anything (the few that
+   exist only carry an error message, Section 3.3). Library `Namespace`
    supports optional contextual `given Namespace` scoping (`AR-5`, defaulting
    to unprefixed names) without introducing ambient target defaults.
 5. **No Speculative v1.1 Abstraction:** v1 models `POSIX.1-2017`, `Bash 3.2+`,
@@ -147,7 +148,9 @@ final class Target[T <: ShellTarget, C <: Capability] private[emitsh] (
   def withCaps[C2 <: Capability](extra: CapSpec[C2]): Target[T, C & C2] =
     new Target[T, C & C2](targetId, caps & extra)
   def script(using Outermost)(body: Builder[T, C] ?=> Unit): Script[T, C] = ...
-  def library(exports: ShFn[T, C, ?, ?]*): Library[T, C] = ...
+  inline def library(inline exports: ShFn[T, C, ?, ?]*): Library[T, C] =
+    checkedLibrary(TypeMacro.checkLibraryExports[T, C](exports))
+  def checkedLibrary(exports: Checked[TypeMacro.LibraryExports, Seq[ShFn[T, C, ?, ?]]]): Library[T, C] = ...
 
 // @implicitNotFound tells the author to define the script outside the enclosing one
 type Outermost = NotGiven[Builder[ShellTarget, Capability]]
@@ -170,8 +173,8 @@ order, Stage 4 emits the checks sorted by `id` and rendered text (`CR-6`).
 @scala.annotation.implicitNotFound(
   "This construct or library requires target ${T} with capabilities ${C}, " +
     "which the enclosing block does not provide. Choose a target that includes " +
-    "it or opt in with withCaps; a target is never widened silently (PR-3..PR-5)."
-)
+    "it or opt in with withCaps; a target is never widened silently."
+) // PR-3..PR-5
 final class Builder[+T <: ShellTarget, +C <: Capability] private[emitsh] (
     private[emitsh] val targetId: TargetId,
     private[emitsh] val caps: CapSpec[?],
@@ -255,7 +258,7 @@ sealed trait Expr[+A <: Str]
 // Fallible capture - NOT a subtype of Expr[A] (SR-7)
 final class Capture[+A <: Str] private[emitsh] (
     private[emitsh] val commands: Ast.AndOr,
-    anyPipe: Boolean,
+    status: Ast.PipeStatus, // Every, until one of the two opt-outs below changes it (Section 4)
 ):
   infix def orElse[T <: ShellTarget, C <: Capability](using
       Builder[T, C]
@@ -294,7 +297,8 @@ sealed trait ParamRef[+A <: Str] extends Expr[A]:
 
 // Read-only positional parameter ($1..$N) inside scripts and ShFn bodies (FR-2)
 final class PositionalParam[+A <: Str] private[emitsh] (
-    val index: Int
+    val index: Int,
+    private[emitsh] val ownerScopeId: Option[ScopeId] = None, // Some = typed parameter of that ShFn
 ) extends ParamRef[A]:
   def name: String = index.toString
 
@@ -485,7 +489,7 @@ enum ArithExpr:
   case Lit(value: String)
   case VarRef(name: String, ownerScopeId: ScopeId)            // Always a local Var[Num]; EnvVar[Num] is refused
   case SpecialParam(symbol: String, ownerScopeId: Option[ScopeId]) // "#", "$", or ShFn Num param "1".."N"
-  case Expand(part: WordPart)                                 // (${#v}), (${#arr[@]}), (${arr[i]}), (${v:-0}), RawExpr
+  case Expand(part: ParamExpand | ArrayElem | ArrayLen | RawExpr) // (${#v}), (${v:-0}), (${arr[i]}), (${#arr[@]}), raw code
   case BinOp(left: ArithExpr, op: String, right: ArithExpr)
 
 enum ParamOp:
@@ -1048,15 +1052,16 @@ object EmitSh:
 ```
 
 Internally, `EmitSh.compile` allocates one local `val errors = ListBuffer.empty[ScriptError]`
-and passes it through Stages 1, 2, and 3 **without short-circuiting** (`CR-1`,
-`CR-2`). Stage 4 (`render`) runs only if `errors.isEmpty`. Lists of commands
+and passes it through Stages 1 and 3 **without short-circuiting** (`CR-1`,
+`CR-2`); Stage 2 refuses nothing. Stage 4 (`Render`) runs only if
+`errors.isEmpty`. Lists of commands
 render in a loop; an expression nested so deeply that a stage overflows the stack
 throws an exception that says to split it with `define`:
 
 ```text
 CompilationUnit[T, C] + CompileConfig
   │
-  ▼  Stage 1: Link & Hoist (link.scala)
+  ▼  Stage 1: Link & Hoist (Link.scala)
      - Discover ShFn graph transitively from AR-3 roots (main, library exports,
        Script.extraFns when deadCodeElimination = Some(false) per CR-5, plus
        active CapEntry.startupCheck trees when emitCapabilityGuard = true)
@@ -1068,22 +1073,26 @@ CompilationUnit[T, C] + CompileConfig
        (of the functions below a repeated name, one per name and depth is followed)
      - Topological sort (helpers before callers; deterministic lexical tie-break & cycle order)
   │
-  ▼  Stage 2: Hygiene, Trap Synthesis & DCE Planning (transform.scala)
+  ▼  Stage 2: Hygiene (Transform.scala)
      - POSIX.1-2017 fns (even inside Bash scripts): prefix locals as _${fnName}_${varName} (AR-4)
      - Bash 3.2+ fns: keep the names; Stage 4 splits `local` for them (FR-22)
      - List the TempDir nodes in the order in which the script makes the folders (AR-8);
-       Stage 4 writes the cleanup and its traps from that list (Startup.scala)
-     - Identify unused side-effect-free Assigns with zero reads or writes
-       (Reassign/ReadInto/ExportVar) and no Capture/RawExpr/
-       AssignDefault/OrFail; apply pruning only after Stage 3 finishes verification
+       Stage 4 writes the cleanup and its traps from that list
   │
-  ▼  Stage 3: Static Verification & Audits (verify.scala)
+  ▼  Between Stages 2 and 3: DCE Planning (UnusedVars.of)
+     - List unused side-effect-free Assigns with zero reads or writes
+       (Reassign/ReadInto/ExportVar) and no Capture/RawExpr/
+       AssignDefault/OrFail; nothing is left out yet, so Stage 3 checks them too
+  │
+  ▼  Stage 3: Static Verification & Audits (Verify.scala)
      - Accumulate ALL CR-3 invariants + SR-2 duplicate local check + SR-3 cross-scope check
        + SR-9 runtime int check + AR-8 trap conflict check + CR-4 audits into `errors`
   │
   ├── errors.nonEmpty ──► Left(Nel(errors.head, errors.tail.toList))
   │
-  ▼  errors.isEmpty ──► Stage 4: Target Renderer (render.scala)
+  ▼  errors.isEmpty ──► DCE (UnusedVars.without): leave out the listed Assigns
+  │
+  ▼  Stage 4: Target Renderer (Render.scala, Startup.scala)
      - Emit header (shebang, PR-2 contract comment, protective `set`, optional guards)
      - Render hoisted functions, cleanup helper, and main body deterministically (CR-6)
   │
@@ -1098,9 +1107,9 @@ CompilationUnit[T, C] + CompileConfig
      `WordPart.VarRef`, `ArithExpr.VarRef`, `ParamExpand` target and `ParamOp`
      operand, `Assign`, `Reassign`, `SaveLastStatus`, `ForIn`, `ReadInto`, `Background.pidVar`,
      and `TempDir` whose `ownerScopeId` is one of the function from `v`
-     to `_${fn.name}_${v}`. `ExportVar` is not rewritten; exporting a
+     to `_${fn.name}_${v}`. `ExportVar` is rewritten as well, but exporting a
      `Posix2017` function-local `Var` is rejected in Stage 3 (`HygieneCollision`)
-     so hygiene never exports a mangled `_fn_VAR` name.
+     so no script exports a mangled `_fn_VAR` name.
    - Every `FnDef` with `targetId == Bash32` retains clean local names. That its
      variables are local is a property of the function (`Transform.hasLocal`) and no
      flag of each statement, so no statement can lack it. Stage 4 emits `local v` (or
@@ -1236,7 +1245,10 @@ CompilationUnit[T, C] + CompileConfig
 
 ### 7.3 Stage 3 Verification Checklist (`CR-3`, `CR-4`, `SR-3`, `SR-9`)
 
-Stage 3 walks the full linked & transformed AST and checks:
+Stage 3 gets the linked AST and the transformed one. Most checks walk the linked
+AST, where a variable has the name that its author gave it. The checks of names in
+the shell (item 6, class `Names` in `compiler/Verify.scala`) and `UnusedPureVar` use
+the transformed one, which has the final names. It checks:
 
 1. **Duplicate `ShFn` names** (recorded by Stage 1, `CR-3.1`).
 2. **Dynamic heredoc delimiter collisions** across all literal and expanded
@@ -1769,8 +1781,11 @@ so the tests that could remove a wrong folder run there without a container:
   `BASH_VERSINFO` guard) requires only:
   1. Adding `Target.Bash44` entrypoints and `(using Builder[Bash44, Capability])`
      operations (no new `ShFn` variance machinery is needed because `Bash44 <: Bash32`).
-  2. Adding the new cases to internal `Ast.Stmt`/`Ast.WordPart` enums (the Scala
-     compiler exhaustively points to every `match` in Stages 1-4 that needs updating).
+  2. Adding the new cases to internal `Ast.Stmt`/`Ast.WordPart` enums. The Scala
+     compiler points to every `match` that lists all cases, such as those of `Tree`,
+     `Rewrite`, `Statements` and `Render`. It is silent where a `match` or `collect`
+     ends with a default, as in `UnusedVars`, `Names`, `Runs`, `Foreign` and
+     `Verify.ofBash`; these are read by hand.
   3. Adding the `bash:4.4` CI container leg (`VR-4`).
 - **Deliberate Refusal Registry (`NFR-5`):** Maintained at `docs/refusals.md`,
   recording `POSIX.1-2024` (deferred), `getopts` (deferred),

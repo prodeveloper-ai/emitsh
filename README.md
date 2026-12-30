@@ -60,6 +60,15 @@ scala-cli run examples/single-file/Greet.scala
 | [emitsh-test](emitsh-test/README.md) | testing scripts, in Scala and in real shells |
 | [examples](examples/README.md) | scripts to read and to start from |
 
+## Building and testing
+
+```sh
+sbt testFull                                    # the suites, in the shells found on this machine
+ci/run-matrix.sh                                # the suites in the pinned shells, on both Scala versions; needs podman or docker
+ci/run-matrix.sh benchmarkLauncher/testFull     # Benchmark 1 alone, in the pinned shells
+ci/smoke-scala-cli.sh                           # a script in a single file, against a library published for the test only; needs scala-cli
+```
+
 ## Documents
 
 - [VISION.md](VISION.md): what emitsh is for, and what it refuses to be
@@ -79,12 +88,3 @@ If you find a way to make a generated script run text from outside as a command,
 
 Apache License 2.0, see [LICENSE](LICENSE).
 Copyright 2026 Pawel Panasewicz.
-
-## Building and testing
-
-```sh
-sbt testFull                                    # the suites, in the shells found on this machine
-ci/run-matrix.sh                                # the suites in the pinned shells, on both Scala versions; needs podman or docker
-ci/run-matrix.sh benchmarkLauncher/testFull     # Benchmark 1 alone, in the pinned shells
-ci/smoke-scala-cli.sh                           # a script in a single file, against a library published for the test only; needs scala-cli
-```
